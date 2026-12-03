@@ -289,24 +289,37 @@ def chart_rate_over_time(rows, split_ts, path):
         d = _utc(r["t"]).date()
         byday[d][0] += 1; byday[d][1] += r["y"]
     days = sorted(byday)
-    fig, ax = plt.subplots(figsize=(9, 3.8))
+    fig, ax = plt.subplots(figsize=(9, 4.2))
     ax.bar(days, [byday[d][0] for d in days], color=PALETTE["light"], label="tokens scanned (live at migration)")
     ax2 = ax.twinx()
+    rate = {d: 100.0 * byday[d][1] / byday[d][0] for d in days}
     solid = [d for d in days if byday[d][0] >= 15]
     thin = [d for d in days if byday[d][0] < 15]
-    ax2.plot(solid, [100.0 * byday[d][1] / byday[d][0] for d in solid], color=PALETTE["rug"], marker="o", ms=3, label="rugged within 24h, % (days with 15+ tokens)")
+    # the line only joins consecutive calendar days with enough tokens; gaps stay gaps
+    runs, run = [], []
+    for d in solid:
+        if run and (d - run[-1]).days != 1:
+            runs.append(run); run = []
+        run.append(d)
+    if run:
+        runs.append(run)
+    for i, r in enumerate(runs):
+        ax2.plot(r, [rate[d] for d in r], color=PALETTE["rug"], marker="o", ms=3, clip_on=False,
+                 label="rugged within 24h, % (days with 15+ tokens)" if i == 0 else None)
     if thin:
-        ax2.scatter(thin, [100.0 * byday[d][1] / byday[d][0] for d in thin], facecolors="none", edgecolors=PALETTE["rug"], s=14, label="days with under 15 tokens")
-    ax2.set_ylim(0, 100); ax2.set_ylabel("rug rate, %")
+        ax2.scatter(thin, [rate[d] for d in thin], facecolors="none", edgecolors=PALETTE["rug"], s=16, clip_on=False, zorder=5,
+                    label="days with under 15 tokens (0% or 100% = one or two tokens)")
+    ax2.set_ylim(-5, 105); ax2.set_yticks([0, 25, 50, 75, 100]); ax2.set_ylabel("rug rate, %")
     ax.axvline(_utc(split_ts).date(), color=PALETTE["grey"], ls=":")
-    ax.text(_utc(split_ts).date(), ax.get_ylim()[1] * 0.95, " test period starts", fontsize=8, color=PALETTE["grey"], va="top")
+    ax.text(_utc(split_ts).date(), ax.get_ylim()[1] * 0.03, " test period starts", fontsize=8, color=PALETTE["grey"], va="bottom", rotation=90)
+    ax.set_ylim(0, max(byday[d][0] for d in days) * 1.18)
     ax.set_ylabel("tokens"); ax.set_title("Tokens evaluated per day and the share rug-pulled within 24 hours", fontsize=10)
     fig.autofmt_xdate()
     for s in ("top",):
         ax.spines[s].set_visible(False); ax2.spines[s].set_visible(False)
     h1, l1 = ax.get_legend_handles_labels(); h2, l2 = ax2.get_legend_handles_labels()
-    ax.legend(h1 + h2, l1 + l2, frameon=False, fontsize=8, loc="upper right")
-    fig.tight_layout(); fig.savefig(path, dpi=160); plt.close(fig)
+    ax.legend(h1 + h2, l1 + l2, frameon=False, fontsize=8, loc="upper center", bbox_to_anchor=(0.5, -0.32), ncol=3)
+    fig.tight_layout(); fig.savefig(path, dpi=160, bbox_inches="tight"); plt.close(fig)
 
 
 # ---------------------------------------------------------------- main
