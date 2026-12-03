@@ -1,0 +1,891 @@
+"""Continuous mode: discover every new pump.fun launch, probe its bonding
+curve at fixed minutes after creation, full-scan the ones that meet your
+criteria, and label outcomes a day later. Everything is logged under data/ so
+train.py can fit models on it.
+
+Discovery:
+  PumpPortal websocket (free): subscribeNewToken + subscribeMigration.
+  Fallback / --poll: RugCheck /v1/stats/new_tokens every 20 s (10 newest).
+
+Probing:
+  All due curves are read in one getMultipleAccounts call per 100 mints,
+  so watching 30 launches a minute costs well under one RPC call per second.
+"""
+
+import json
+import os
+import queue
+import threading
+import time
+
+from . import chain, dataset, notify, sources
+
+
+def _log(msg):
+    print(time.strftime("%H:%M:%S"), chain.redact(msg), flush=True)
+
+
+class PumpPortalFeed(threading.Thread):
+    URL = "wss://pumpportal.fun/api/data"
+
+    def __init__(self, out):
+        super().__init__(daemon=True)
+        self.out = out
+        self.stop_event = threading.Event()
+        self.connected = False
+        self.errors = 0
+        self.last_error_at = None
+        self.last_message_at = None
+        self.cmds = queue.Queue()      # subscription changes, applied by the feed thread
+        self.accounts = set()          # wallets whose trades we follow
+        self.tokens = set()            # coins whose first minutes of trades we tap
+
+    # subscription changes are queued and sent from the feed thread, which owns the socket
+    def set_accounts(self, keys):
+        self.cmds.put(("accounts", set(keys)))
+
+    def subscribe_tokens(self, mints):
+        if mints:
+            self.cmds.put(("token+", list(mints)))
+
+    def unsubscribe_tokens(self, mints):
+        if mints:
+            self.cmds.put(("token-", list(mints)))
+
+    def _apply_cmds(self, ws):
+        while True:
+            try:
+                kind, arg = self.cmds.get_nowait()
+            except queue.Empty:
+                return
+            if kind == "accounts":
+                gone, new = self.accounts - arg, arg - self.accounts
+                if gone:
+                    ws.send(json.dumps({"method": "unsubscribeAccountTrade", "keys": sorted(gone)}))
+                if new:
+                    ws.send(json.dumps({"method": "subscribeAccountTrade", "keys": sorted(new)}))
+                self.accounts = set(arg)
+            elif kind == "token+":
+                new = [m for m in arg if m not in self.tokens]
+                if new:
+                    self.tokens.update(new)
+                    ws.send(json.dumps({"method": "subscribeTokenTrade", "keys": new}))
+            elif kind == "token-":
+                gone = [m for m in arg if m in self.tokens]
+                if gone:
+                    self.tokens.difference_update(gone)
+                    ws.send(json.dumps({"method": "unsubscribeTokenTrade", "keys": gone}))
+
+    def run(self):
+        import websocket  # pip install websocket-client
+        backoff = 2
+        while not self.stop_event.is_set():
+            ws = None
+            try:
+                ws = websocket.create_connection(self.URL, timeout=20)
+                ws.send(json.dumps({"method": "subscribeNewToken"}))
+                ws.send(json.dumps({"method": "subscribeMigration"}))
+                if self.accounts:
+                    ws.send(json.dumps({"method": "subscribeAccountTrade", "keys": sorted(self.accounts)}))
+                if self.tokens:
+                    ws.send(json.dumps({"method": "subscribeTokenTrade", "keys": sorted(self.tokens)}))
+                ws.settimeout(5)
+                self.connected = True
+                backoff = 2
+                idle = 0
+                while not self.stop_event.is_set():
+                    self._apply_cmds(ws)
+                    try:
+                        msg = ws.recv()
+                    except websocket.WebSocketTimeoutException:
+                        idle += 5
+                        if idle >= 60:
+                            ws.ping()
+                            idle = 0
+                        continue
+                    idle = 0
+                    if not msg:
+                        continue
+                    try:
+                        data = json.loads(msg)
+                    except ValueError:
+                        continue
+                    if isinstance(data, dict):
+                        self.last_message_at = time.time()
+                        self.out.put(data)
+            except Exception as e:
+                self.connected = False
+                self.errors += 1
+                self.last_error_at = time.time()
+                _log("pumpportal feed error: %s (reconnect in %ds)" % (str(e)[:100], backoff))
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 60)
+            finally:
+                try:
+                    if ws:
+                        ws.close()
+                except Exception:
+                    pass
+
+
+class RugCheckPoller(threading.Thread):
+    """Polls RugCheck's newest-tokens endpoint. Coarser than the websocket
+    (10 tokens per call) but needs no extra dependency."""
+
+    def __init__(self, out, interval=20):
+        super().__init__(daemon=True)
+        self.out = out
+        self.interval = interval
+        self.stop_event = threading.Event()
+        self.seen = set()
+
+    def run(self):
+        while not self.stop_event.is_set():
+            try:
+                rows = sources._get("https://api.rugcheck.xyz/v1/stats/new_tokens", timeout=15) or []
+                for r in rows:
+                    m = r.get("mint")
+                    if not m or m in self.seen:
+                        continue
+                    self.seen.add(m)
+                    self.out.put({"txType": "create", "mint": m, "symbol": r.get("symbol"),
+                                  "traderPublicKey": r.get("creator"), "createAt": r.get("createAt"), "source": "rugcheck"})
+                if len(self.seen) > 50000:
+                    self.seen = set(list(self.seen)[-20000:])
+            except Exception as e:
+                _log("rugcheck poll error: %s" % str(e)[:100])
+            self.stop_event.wait(self.interval)
+
+
+class Watcher:
+    def __init__(self, cfg, checks=(2, 10, 30), min_sol=3.0, min_progress=None, max_dev_buy_sol=None,
+                 scan_all=False, max_scans_per_hour=60, tick=30, autolabel_every=3600,
+                 post_migration_minutes=20, poll=False, on_scan=None,
+                 notify_max_risk=45, notify_min_prob=0.05, notify_graduations=True, retrain_hours=24, telegram=None,
+                 paper=None):
+        self.cfg = cfg
+        self.paper = paper  # PaperTrader or None
+        self.last_curves = {}
+        self.book = None
+        self.strategies = []
+        if cfg.get("book"):
+            from . import strategies as S
+            from .book import Book
+            self.book = Book(data_dir=cfg["data_dir"], stake=0.1, persist=True, telegram=None)
+            self.strategies = S.build_default()
+        self.notify_max_risk = notify_max_risk
+        self.notify_min_prob = notify_min_prob
+        self.notify_graduations = notify_graduations
+        self.retrain_hours = retrain_hours
+        self.telegram = telegram or notify.Telegram()
+        self.narrative = None
+        if cfg.get("narrative", True):
+            from .narrative import NarrativeDetector, TrendFeeds
+            feeds = TrendFeeds(interval=300, log=_log) if cfg.get("trend_feeds", True) else None
+            self.narrative = NarrativeDetector(feeds=feeds, telegram=self.telegram, log=_log)
+            self.cfg["narr_lookup"] = lambda mint: (self.candidates.get(mint) or {}).get("narr")
+            self.narrative_path = os.path.join(cfg["data_dir"], "narrative_counts.json")
+            try:
+                n = self.narrative.bursts.load(self.narrative_path)
+                if n:
+                    _log("narrative: loaded %d terms of launch-name history" % n)
+                else:
+                    n = self.narrative.bursts.seed_from_probes(os.path.join(cfg["data_dir"], "probes.jsonl"), time.time() - 8 * 86400)
+                    if n:
+                        _log("narrative: seeded name history from %d recorded launches" % n)
+            except Exception as e:
+                _log("narrative history load failed: %s" % str(e)[:80])
+        self.wallets = None
+        # trade taps: every launch is subscribed from creation and its first buyers buffered;
+        # the buffer is kept (graded later) only if the coin has tap_min_sol at the 2-minute probe
+        self.taps = {}                 # mint -> {"started": t, "rank": n, "buf": [...], "flushed": bool}
+        self.tap_min_sol = cfg.get("tap_min_sol", 2.0)
+        self._tap_sub, self._tap_unsub = [], []
+        if cfg.get("wallets", True):
+            from .wallets import WalletBook
+            self.wallets = WalletBook(cfg["data_dir"], top_k=int(cfg.get("wallet_top_k") or 30), log=_log)
+            self.cfg["wallet_features"] = self.wallets.features_for
+            try:
+                t0 = time.time()
+                self.wallets.regrade()
+                _log("wallets: %d events loaded, graded in %.0f s; %s" % (len(self.wallets.events), time.time() - t0, self.wallets.summary()))
+            except Exception as e:
+                _log("wallet grading failed: %s" % str(e)[:100])
+        self.last_retrain = None
+        self.last_daily = None
+        self.day_stats = {"discovered": 0, "scans": 0, "migrations": 0, "alerts": 0}
+        self.checks = sorted(checks)
+        self.min_sol = min_sol
+        self.min_progress = min_progress
+        self.max_dev_buy_sol = max_dev_buy_sol
+        self.scan_all = scan_all
+        self.max_scans_per_hour = max_scans_per_hour
+        self.tick_seconds = tick
+        self.autolabel_every = autolabel_every
+        self.post_migration_minutes = post_migration_minutes
+        self.poll = poll
+        self.on_scan = on_scan  # callable(mint, cfg) -> result; injected for tests
+        self.data_dir = cfg["data_dir"]
+
+        self.queue = queue.Queue()
+        self.candidates = {}      # mint -> state
+        self.scan_queue = []      # (due_time, mint, reason)
+        self.scanned = set()
+        self.alerted = set()      # coins that got a Telegram alert; re-scanned at later checks
+        self.hour_start = None
+        self.scans_this_hour = 0
+        self.max_scans_per_day = cfg.get("max_scans_per_day") or 0
+        self.scans_today = 0
+        self.scan_day = None
+        self.last_autolabel = None
+        self.stats = {"discovered": 0, "probes": 0, "scans": 0, "migrations": 0, "labels": 0}
+
+        rpc_url = cfg.get("rpc_url") or "https://api.mainnet-beta.solana.com"
+        if cfg.get("helius_key") and "mainnet-beta.solana.com" in rpc_url:
+            rpc_url = "https://mainnet.helius-rpc.com/?api-key=" + cfg["helius_key"]
+        self.rpc = cfg.get("rpc") or chain.Rpc(rpc_url, min_interval=0.26 if "mainnet-beta.solana.com" in rpc_url else 0.15)
+
+    # --- discovery -------------------------------------------------------------
+
+    def start_feed(self):
+        if not self.poll:
+            try:
+                import importlib
+                importlib.import_module("websocket")  # websocket-client
+                self.feed = PumpPortalFeed(self.queue)
+                if self.wallets:
+                    wl = self.wallets.watchlist()
+                    self.feed.set_accounts(wl)
+                    _log("wallet watch: following %d wallets" % len(wl))
+                self.feed.start()
+                _log("discovery: PumpPortal websocket")
+                return
+            except ImportError:
+                _log("websocket-client not installed (pip install websocket-client); falling back to RugCheck polling")
+        self.feed = RugCheckPoller(self.queue)
+        self.feed.start()
+        _log("discovery: RugCheck new_tokens polling")
+
+    def ingest(self, msg, now=None):
+        now = now or time.time()
+        kind = msg.get("txType")
+        mint = msg.get("mint")
+        if not mint:
+            return
+        if kind == "create":
+            if mint in self.candidates:
+                return
+            created = now
+            if msg.get("createAt"):
+                from .features import _parse_iso
+                created = _parse_iso(msg["createAt"]) or now
+            self.candidates[mint] = {
+                "mint": mint, "created_at": created, "name": msg.get("name"), "symbol": msg.get("symbol"),
+                "creator": msg.get("traderPublicKey"), "dev_buy_sol": _num(msg.get("solAmount")),
+                "dev_buy_tokens": _num(msg.get("initialBuy")), "pool": msg.get("pool"),
+                "next_check": 0, "complete": False, "migrated_at": None, "post_scan_queued": False, "narr": None,
+            }
+            if self.narrative:
+                try:
+                    self.candidates[mint]["narr"] = self.narrative.on_launch(mint, created, msg.get("symbol") or "", msg.get("name"), now)
+                except Exception as e:
+                    _log("narrative error: %s" % str(e)[:80])
+            self.stats["discovered"] += 1
+            self.day_stats["discovered"] += 1
+            self._tap_start(mint, now)
+        elif kind in ("buy", "sell"):
+            self.on_trade(msg, now)
+        elif kind == "migrate":
+            self.stats["migrations"] += 1
+            self.day_stats["migrations"] += 1
+            self.feed_book({"kind": "migrate", "t": now, "mint": mint})
+            st = self.candidates.get(mint)
+            if st is None:
+                st = self.candidates[mint] = {"mint": mint, "created_at": None, "name": None, "symbol": None, "creator": None,
+                                              "dev_buy_sol": None, "dev_buy_tokens": None, "pool": msg.get("pool"),
+                                              "next_check": len(self.checks), "complete": True, "migrated_at": now, "post_scan_queued": False}
+            already = st.get("complete")
+            st["complete"] = True
+            st["migrated_at"] = st.get("migrated_at") or now
+            self._queue_post_migration(st, now)
+            if self.notify_graduations and not already and mint in self.scanned:
+                self.telegram.send("graduated: %s %s\nhttps://pump.fun/coin/%s" % (st.get("symbol") or "", mint, mint))
+
+    def _queue_post_migration(self, st, now):
+        """Two scans: one right at migration (features observed before the
+        20-minute window the literature says decides survival, so a model
+        trained on it is honest) and one after the window (descriptive)."""
+        if st["post_scan_queued"]:
+            return
+        st["post_scan_queued"] = True
+        self.scan_queue.append((st["migrated_at"], st["mint"], "at-migration"))
+        self.scan_queue.append((st["migrated_at"] + self.post_migration_minutes * 60, st["mint"], "post-migration"))
+
+    # --- wallet watch and trade taps ----------------------------------------------------
+
+    def on_trade(self, msg, now=None):
+        """A trade from the account feed (a watched wallet) or a token tap (a
+        coin whose first minutes we record). Records early buyers for the
+        grader; alerts and marks the coin when a graded wallet buys it young."""
+        if not self.wallets:
+            return
+        now = now or time.time()
+        mint = msg.get("mint")
+        st = self.candidates.get(mint)
+        created_at = st.get("created_at") if st else None
+        tap = self.taps.get(mint)
+        is_buy = (msg.get("txType") or "").lower() == "buy"
+        wallet = msg.get("traderPublicKey")
+        if tap is not None and is_buy and wallet:
+            tap["rank"] += 1
+            sol = _num(msg.get("solAmount")) or 0.0
+            if tap["rank"] <= 20 or sol >= 1.0:
+                ev = (wallet, now, sol, tap["rank"], (now - created_at) if created_at else None)
+                if tap["flushed"]:
+                    self.wallets.record(wallet, mint, now, kind="tap", sol=sol, pos=tap["rank"], age=ev[4])
+                elif len(tap["buf"]) < 40:
+                    tap["buf"].append(ev)
+        if wallet not in self.wallets.watchset:
+            return
+        try:
+            a = self.wallets.on_trade(msg, created_at, now)
+        except Exception as e:
+            _log("wallet watch error: %s" % str(e)[:80])
+            return
+        if not a:
+            return
+        if st is None:
+            # a watched wallet bought a coin the create feed has not delivered: probe it anyway
+            st = self.candidates[mint] = {"mint": mint, "created_at": now, "name": None, "symbol": None, "creator": None,
+                                          "dev_buy_sol": None, "dev_buy_tokens": None, "pool": msg.get("pool"),
+                                          "next_check": 0, "complete": False, "migrated_at": None, "post_scan_queued": False, "narr": None}
+        st.setdefault("watched_buys", []).append({"wallet": a["wallet"], "grade": a["grade"], "n": a["n"], "age": a["age"], "sol": a["sol"], "t": now})
+        self.stats["wallet_alerts"] = self.stats.get("wallet_alerts", 0) + 1
+        try:
+            self.telegram.send(self.wallets.alert_text(a, st.get("symbol")))
+        except Exception as e:
+            _log("wallet alert error: %s" % str(e)[:80])
+        self.feed_book({"kind": "wallet_buy", "t": now, "mint": mint, "price": a["price"], "wallet": a["wallet"],
+                        "grade": a["grade"], "n": a["n"], "age": a["age"], "sol": a["sol"], "created_at": created_at})
+        if mint not in self.scanned and a["price"]:
+            self.scan_queue.append((now, mint, "wallet-buy"))
+            self.scanned.add(mint)
+
+    MAX_LIVE_TAPS = 1500   # safety cap on token subscriptions; normal load is a few dozen
+
+    def _tap_start(self, mint, now):
+        if mint in self.taps or not self.wallets:
+            return
+        if len(self.taps) >= self.MAX_LIVE_TAPS:
+            self.stats["taps_skipped"] = self.stats.get("taps_skipped", 0) + 1
+            return
+        self.taps[mint] = {"started": now, "rank": 0, "buf": [], "flushed": False}
+        self._tap_sub.append(mint)
+
+    def _tap_keep(self, mint):
+        """The coin drew money by its 2-minute probe: hand its first buyers to the grader."""
+        tap = self.taps.get(mint)
+        if not tap or tap["flushed"]:
+            return
+        tap["flushed"] = True
+        for wallet, t, sol, rank, age in tap["buf"]:
+            self.wallets.record(wallet, mint, t, kind="tap", sol=sol, pos=rank, age=age)
+        tap["buf"] = []
+
+    def _tap_stop(self, mint):
+        if self.taps.pop(mint, None) is None:
+            return
+        self._tap_unsub.append(mint)
+
+    def _flush_tap_subscriptions(self):
+        """Batch the subscription changes of the last tick onto the socket."""
+        feed = getattr(self, "feed", None)
+        if feed is not None and hasattr(feed, "subscribe_tokens"):
+            feed.subscribe_tokens(self._tap_sub)
+            feed.unsubscribe_tokens(self._tap_unsub)
+        self._tap_sub, self._tap_unsub = [], []
+
+    def _expire_taps(self, now, max_age=2100):
+        for m in [m for m, t in self.taps.items() if now - t["started"] > max_age]:
+            self._tap_stop(m)
+        self._flush_tap_subscriptions()
+
+    def _float_concentration(self, mint, curve):
+        """Share of the tokens sold so far held by the top 10 wallets (the one
+        curve-stage signal that separated graduates from dumps: 39% vs 80%).
+        One holder read on the shared RPC budget; None if it fails."""
+        try:
+            holders = chain.get_largest_holders(self.rpc, mint)
+        except Exception as e:
+            _log("float read failed %s: %s" % (mint[:8], str(e)[:60]))
+            return None
+        circulating = max(1, chain.INITIAL_REAL_TOKEN_RESERVES - (curve.get("real_token_reserves") or 0))
+        amounts = sorted((h["amount"] for h in holders if not h.get("is_program_owned")), reverse=True)
+        return min(100.0, sum(amounts[:10]) / float(circulating) * 100.0) if amounts else None
+
+    def refresh_watchlist(self):
+        """Daily: regrade every wallet from the outcomes that arrived, then
+        follow whoever earned it now."""
+        if not self.wallets:
+            return
+        try:
+            self.wallets.regrade()
+            wl = self.wallets.watchlist()
+            feed = getattr(self, "feed", None)
+            if feed is not None and hasattr(feed, "set_accounts"):
+                feed.set_accounts(wl)
+            _log("wallet watch: following %d wallets; %s" % (len(wl), self.wallets.summary()))
+        except Exception as e:
+            _log("wallet regrade error: %s" % str(e)[:100])
+
+    # --- strategy book --------------------------------------------------------------
+
+    def feed_book(self, ev):
+        if not self.book:
+            return
+        try:
+            self.book.on_event(ev)
+        except Exception as e:
+            _log("book mark error: %s" % str(e)[:100])
+        for st in self.strategies:
+            try:
+                st.on_event(ev, self.book)
+            except Exception as e:
+                _log("strategy %s error: %s" % (st.name, str(e)[:100]))
+
+    # --- probing and criteria ----------------------------------------------------
+
+    def due_candidates(self, now):
+        due = []
+        for st in self.candidates.values():
+            i = st["next_check"]
+            if i >= len(self.checks) or st["created_at"] is None:
+                continue
+            if now >= st["created_at"] + self.checks[i] * 60:
+                due.append(st)
+        return due
+
+    def passes(self, st, curve, t_minutes):
+        if self.scan_all:
+            return True
+        narr = st.get("narr") or {}
+        if narr.get("narr_score", 0) >= 2.0 and (curve.get("sol_in_curve") or 0) >= 1.0:
+            return True  # first to a live story with any demand at all: worth a look
+        if self.max_dev_buy_sol is not None and st.get("dev_buy_sol") is not None and st["dev_buy_sol"] > self.max_dev_buy_sol:
+            return False
+        sol = curve.get("sol_in_curve")
+        progress = curve.get("progress_pct") or 0.0
+        if self.min_progress is not None and progress < self.min_progress:
+            return False
+        if sol is not None:
+            return sol >= self.min_sol
+        return progress >= self.min_sol / 85.0 * 100.0  # non-SOL quote: same point on the curve
+
+    def tick(self, now=None, curves=None):
+        now = now or time.time()
+        due = self.due_candidates(now)
+        want = [st["mint"] for st in due]
+        if self.paper and not self.paper.exit_rpc:
+            want += [m for m in self.paper.open if m not in want]
+        if not want:
+            self._flush_tap_subscriptions()
+            return
+        if curves is None:
+            try:
+                curves = chain.get_bonding_curves(self.rpc, want)
+            except Exception as e:
+                _log("probe error: %s" % str(e)[:120])
+                if "429" in str(e):
+                    self.stats["rpc_429"] = self.stats.get("rpc_429", 0) + 5
+                return
+        self.last_curves = curves
+        if self.paper and not self.paper.exit_rpc:
+            try:
+                self.paper.mark(curves, now)  # no exit thread configured: mark on the probe tick
+            except Exception as e:
+                _log("paper mark error: %s" % str(e)[:120])
+        if not due:
+            return
+        for st in due:
+            i = st["next_check"]
+            t_minutes = self.checks[i]
+            st["next_check"] = i + 1
+            curve = curves.get(st["mint"])
+            if not curve or not curve.get("exists"):
+                dataset.log_probe({"mint": st["mint"], "created_at": st["created_at"], "t_minutes": t_minutes,
+                                   "probed_at": int(now), "exists": False, "dev_buy_sol": st.get("dev_buy_sol")}, self.data_dir)
+                st["next_check"] = len(self.checks)  # account gone: stop probing
+                self._tap_stop(st["mint"])
+                self.feed_book({"kind": "probe", "t": now, "mint": st["mint"], "t_minutes": t_minutes, "curve": {"exists": False},
+                                "created_at": st["created_at"], "symbol": st.get("symbol")})
+                continue
+            self.stats["probes"] += 1
+            if self.narrative and t_minutes == self.checks[0]:
+                # rescore before the book sees the probe: by now the copies that reveal a first exist
+                try:
+                    st["narr"] = self.narrative.on_probe(st["mint"], st["created_at"], st.get("symbol") or "", st.get("name"))
+                    if (curve.get("sol_in_curve") or 0) >= 1.0 and not curve.get("complete"):
+                        self.narrative.alert(st["mint"], st["narr"], st.get("symbol") or "", st.get("name"), curve.get("sol_in_curve"), st["created_at"])
+                except Exception as e:
+                    _log("narrative rescore error: %s" % str(e)[:80])
+            if self.paper:
+                try:
+                    self.paper.note_probe(st["mint"], t_minutes, curve, st["created_at"], st.get("symbol"), now)
+                except Exception as e:
+                    _log("paper candidate error: %s" % str(e)[:80])
+            sol_now = curve.get("sol_in_curve") or 0.0
+            if t_minutes == self.checks[0]:
+                if sol_now >= self.tap_min_sol and not curve.get("complete") and curve.get("quote") == "SOL":
+                    self._tap_keep(st["mint"])      # its first buyers are worth grading; keep recording
+                else:
+                    self._tap_stop(st["mint"])
+            elif t_minutes >= 30 or curve.get("complete"):
+                self._tap_stop(st["mint"])
+            float30 = None
+            if t_minutes == 30 and sol_now >= 5.0 and not curve.get("complete") and curve.get("real_token_reserves") is not None:
+                float30 = self._float_concentration(st["mint"], curve)
+            self.feed_book({"kind": "probe", "t": now, "mint": st["mint"], "t_minutes": t_minutes, "curve": curve,
+                            "created_at": st["created_at"], "symbol": st.get("symbol"), "dev_buy_sol": st.get("dev_buy_sol"),
+                            "narr": st.get("narr"), "watched_buys": st.get("watched_buys"), "top10_circ_pct_30m": float30})
+            wb = st.get("watched_buys") or []
+            row = {
+                "mint": st["mint"], "created_at": st["created_at"], "t_minutes": t_minutes, "probed_at": int(now),
+                "exists": True, "sol_in_curve": curve.get("sol_in_curve"), "progress_pct": curve.get("progress_pct"),
+                "complete": curve.get("complete"), "quote": curve.get("quote"), "mayhem": curve.get("mayhem"),
+                "dev_buy_sol": st.get("dev_buy_sol"), "dev_buy_tokens": st.get("dev_buy_tokens"),
+                "creator": curve.get("creator") or st.get("creator"), "symbol": st.get("symbol"), "name": st.get("name"),
+                "watched_buys": len(wb), "watched_grade_max": max((b["grade"] or 0) for b in wb) if wb else None,
+                "watched_first_age": min((b["age"] for b in wb if b["age"] is not None), default=None) if wb else None,
+                "top10_circ_pct_30m": float30,
+            }
+            if st.get("narr"):
+                row.update({k: v for k, v in st["narr"].items() if k in ("narr_term", "narr_burst_ratio", "narr_position", "narr_first", "narr_score", "narr_offplatform_terms")})
+            dataset.log_probe(row, self.data_dir)
+            if curve.get("complete"):
+                st["complete"] = True
+                st["migrated_at"] = st["migrated_at"] or now
+                st["next_check"] = len(self.checks)
+                self._queue_post_migration(st, now)
+                if self.notify_graduations and st["mint"] in self.scanned:
+                    self.telegram.send("graduated: %s %s\nhttps://pump.fun/coin/%s" % (st.get("symbol") or "", st["mint"], st["mint"]))
+                continue
+            sol_txt = ("%.1f SOL in curve" % curve["sol_in_curve"]) if curve.get("sol_in_curve") is not None else ("%s-quoted curve" % curve.get("quote", "?"))
+            desc = "check %gm: %s, %.0f%%" % (t_minutes, sol_txt, curve.get("progress_pct") or 0)
+            if st["mint"] not in self.scanned and self.passes(st, curve, t_minutes):
+                self.scan_queue.append((now, st["mint"], desc))
+                self.scanned.add(st["mint"])
+            elif st["mint"] in self.alerted:
+                self.scan_queue.append((now, st["mint"], "follow-up " + desc))
+        # forget candidates that are fully probed and have no scan pending
+        queued = set(q[1] for q in self.scan_queue)
+        for m in [m for m, st in self.candidates.items() if st["next_check"] >= len(self.checks) and m not in queued]:
+            del self.candidates[m]
+        self._flush_tap_subscriptions()
+
+    # --- scanning ---------------------------------------------------------------------
+
+    def run_due_scans(self, now=None, max_late_seconds=3600):
+        now = now or time.time()
+        if self.hour_start is None or now - self.hour_start >= 3600:
+            self.hour_start, self.scans_this_hour = now, 0
+        # A scan is a snapshot at a decision time; one that is an hour late is
+        # a different (and misleading) sample, so drop it instead of running it.
+        stale = [q for q in self.scan_queue if now - q[0] > max_late_seconds]
+        if stale:
+            for q in stale:
+                self.scan_queue.remove(q)
+            self.stats["dropped"] = self.stats.get("dropped", 0) + len(stale)
+            _log("dropped %d scans that were over an hour late (budget too small for the flow)" % len(stale))
+        ready = [q for q in self.scan_queue if q[0] <= now]
+        # post-migration scans first: graduations are rare and the 20-minute
+        # window is the one the literature measures
+        day = time.strftime("%Y-%m-%d", time.gmtime(now))
+        if day != self.scan_day:
+            self.scan_day, self.scans_today = day, 0
+        for q in sorted(ready, key=lambda q: (0 if q[2] in ("at-migration", "post-migration") else 1, q[0])):
+            if self.scans_this_hour >= self.max_scans_per_hour:
+                _log("scan budget for this hour used (%d); %d queued" % (self.max_scans_per_hour, len(self.scan_queue)))
+                return
+            if self.max_scans_per_day and self.scans_today >= self.max_scans_per_day:
+                return
+            self.scan_queue.remove(q)
+            _, mint, reason = q
+            try:
+                result = self.on_scan(mint, self.cfg)
+                dataset.log_scan(result, self.data_dir, reason)
+                self.scans_this_hour += 1
+                self.scans_today += 1
+                self.stats["scans"] += 1
+                self.day_stats["scans"] += 1
+                sc = result["score"]
+                f = result["features"]
+                _log("scan %s %s | %s | risk %s | p(%s)=%.1f%% | %s" % (
+                    mint, f.get("symbol") or "", sc["verdict"], sc["risk_score"], sc["outcome_label"].split(" ")[0],
+                    sc["outcome_probability"] * 100, reason))
+                failed = ["%s (%s)" % (k, v) for k, v in (result.get("sources") or {}).items() if v not in ("ok", "empty")]
+                if failed:
+                    _log("  sources failed: " + "; ".join(failed))
+                    self.stats["rpc_429"] = self.stats.get("rpc_429", 0) + sum(1 for v in failed if "429" in v)
+            except Exception as e:
+                _log("scan error %s: %s" % (mint, str(e)[:120]))
+                continue
+            try:
+                if reason.startswith("follow-up") or reason in ("at-migration", "post-migration"):
+                    if mint in self.alerted:
+                        self.telegram.send(notify.scan_message(result, reason))
+                elif self.should_alert(result):
+                    self.day_stats["alerts"] += 1
+                    self.alerted.add(mint)
+                    self.telegram.send(notify.scan_message(result, reason))
+            except Exception as e:
+                _log("alert error %s: %s" % (mint, str(e)[:120]))
+            if self.paper:
+                try:
+                    self.paper.note_scan(result)
+                except Exception as e:
+                    _log("paper note error %s: %s" % (mint, str(e)[:120]))
+            if self.wallets and f.get("early_wallets"):
+                try:
+                    self.wallets.record_early_buyers(mint, f["early_wallets"], now)
+                except Exception as e:
+                    _log("wallet record error %s: %s" % (mint, str(e)[:80]))
+            self.feed_book({"kind": "scan", "t": time.time(), "mint": mint, "reason": reason, "verdict": sc["verdict"],
+                            "risk": sc["risk_score"], "features": f})
+
+    def should_alert(self, result):
+        sc = result["score"]
+        if sc["risk_score"] > self.notify_max_risk:
+            return False
+        p = result.get("model_probability")
+        if p is None:
+            p = sc["outcome_probability"]
+        return p >= self.notify_min_prob
+
+    # --- labeling ----------------------------------------------------------------------
+
+    def maybe_autolabel(self, now=None):
+        now = now or time.time()
+        if self.last_autolabel is None:
+            self.last_autolabel = now
+            return
+        if now - self.last_autolabel < self.autolabel_every:
+            return
+        self.last_autolabel = now
+        try:
+            n = autolabel_scans(self.cfg, 24, on_label=self.feed_book) + autolabel_probes(self.rpc, self.data_dir, 24, on_label=self.feed_book)
+            self.stats["labels"] += n
+            _log("autolabel: %d new labels" % n)
+            if self.book:
+                self.book.expire(now)
+        except Exception as e:
+            _log("autolabel error: %s" % str(e)[:120])
+        self.maybe_retrain(now)
+        self.maybe_daily_summary(now)
+
+    def health_check(self, now=None):
+        """Warn (at most hourly) when discovery or the RPC has gone quiet, so a
+        dead feed or an exhausted RPC plan is noticed the same day."""
+        now = now or time.time()
+        last = getattr(self, "_last_health_warn", 0)
+        if now - last < 3600:
+            return
+        problems = []
+        feed = getattr(self, "feed", None)
+        lm = getattr(feed, "last_message_at", None)
+        if feed is not None and lm is not None and now - lm > 600:
+            problems.append("no launches from the feed for %d min" % ((now - lm) / 60))
+        if feed is not None and lm is None and now - getattr(self, "_started", now) > 600:
+            problems.append("feed never delivered a launch")
+        if self.stats.get("rpc_429", 0) >= 20:
+            problems.append("%d RPC rate-limit failures since last warning (plan exhausted?)" % self.stats["rpc_429"])
+            self.stats["rpc_429"] = 0
+        if problems:
+            self._last_health_warn = now
+            msg = "pumpscan health: " + "; ".join(problems)
+            _log(msg)
+            self.telegram.send(msg)
+
+    def maybe_retrain(self, now):
+        if not self.retrain_hours:
+            return
+        if self.last_retrain is None:
+            self.last_retrain = now
+            return
+        if now - self.last_retrain < self.retrain_hours * 3600:
+            return
+        self.last_retrain = now
+        try:
+            import train
+        except ImportError:
+            return
+        lines = []
+        for stage in ("probe", "pregrad", "postgrad"):
+            try:
+                model = train.fit(stage, self.data_dir, min_rows=100)
+                if model:
+                    lines.append("%s model refit: %d rows, %d positives" % (stage, model["rows"], model["positives"]))
+            except Exception as e:
+                lines.append("%s model: %s" % (stage, str(e)[:80]))
+        if lines:
+            _log("retrain: " + "; ".join(lines))
+            self.telegram.send("retrain\n" + "\n".join(lines))
+        try:
+            import evaluate
+            rep = evaluate.evaluate(self.data_dir, days=7)
+            _log(rep["text"])
+            self.telegram.send(evaluate.short_summary(rep))
+            with open(os.path.join(self.data_dir, "eval_latest.json"), "w") as fh:
+                json.dump({k: v for k, v in rep.items() if k != "text"}, fh, indent=1)
+        except Exception as e:
+            _log("evaluate error: %s" % str(e)[:120])
+
+    def maybe_daily_summary(self, now):
+        if self.last_daily is None:
+            self.last_daily = now
+            return
+        if now - self.last_daily < 86400:
+            return
+        self.last_daily = now
+        d = self.day_stats
+        msg = "pumpscan daily: %d launches seen, %d full scans, %d migrations, %d alerts, %d labels total" % (
+            d["discovered"], d["scans"], d["migrations"], d["alerts"], self.stats["labels"])
+        if self.paper:
+            msg += "\n" + self.paper.summary()
+        if self.book:
+            msg += "\nbook:\n" + self.book.report()
+        if self.narrative:
+            msg += "\n" + self.narrative.summary()
+        if self.wallets:
+            self.refresh_watchlist()
+            msg += "\n" + self.wallets.summary()
+        _log(msg)
+        self.telegram.send(msg)
+        for k in d:
+            d[k] = 0
+
+    # --- main loop -----------------------------------------------------------------------
+
+    def run(self):
+        self._started = time.time()
+        self.start_feed()
+        if self.narrative and self.narrative.feeds:
+            self.narrative.feeds.start()
+        if self.paper:
+            self.paper.start_exit_thread()
+        _log("watching: checks at %s min, min %.1f SOL in curve%s, max %d full scans/hour, telegram %s" % (
+            ",".join(str(c) for c in self.checks), self.min_sol, " (scan all)" if self.scan_all else "",
+            self.max_scans_per_hour, "on" if self.telegram.enabled else "off"))
+        self.telegram.send("pumpscan watcher started")
+        last_report = time.time()
+        next_tick = 0.0
+        while True:
+            # feed messages are handled as they arrive (a watched wallet's buy is
+            # worth seconds); probes, scans and labeling keep their own cadence
+            try:
+                self.ingest(self.queue.get(timeout=1.0))
+                while True:
+                    self.ingest(self.queue.get_nowait())
+            except queue.Empty:
+                pass
+            except Exception as e:
+                _log("ingest error: %s" % str(e)[:120])
+            if time.time() < next_tick:
+                continue
+            next_tick = time.time() + self.tick_seconds
+            self.tick()
+            if self.paper:
+                try:
+                    self.paper.entry_pass()
+                except Exception as e:
+                    _log("paper entry error: %s" % str(e)[:120])
+            self.run_due_scans()
+            self.maybe_autolabel()
+            self.health_check()
+            if time.time() - last_report >= 300:
+                last_report = time.time()
+                _log("5-min report: %d launches seen, %d probes, %d scans, %d migrations, %d candidates live, %d scans queued, %d dropped, rpc calls today %d%s" % (
+                    self.stats["discovered"], self.stats["probes"], self.stats["scans"], self.stats["migrations"],
+                    len(self.candidates), len(self.scan_queue), self.stats.get("dropped", 0), self.rpc.calls_today,
+                    ("/%d" % self.rpc.daily_budget) if self.rpc.daily_budget else ""))
+                if self.paper:
+                    _log(self.paper.summary())
+                if self.book:
+                    _log(self.book.report())
+                if self.wallets:
+                    _log(self.wallets.summary() + "; taps live %d" % len(self.taps))
+                    self._expire_taps(time.time())
+                if self.narrative:
+                    _log(self.narrative.summary())
+                    self.narrative.bursts.prune(time.time())
+                    try:
+                        self.narrative.bursts.save(self.narrative_path)
+                    except Exception as e:
+                        _log("narrative history save failed: %s" % str(e)[:80])
+
+
+def _num(v):
+    try:
+        return float(v) if v is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def autolabel_scans(cfg, min_age_hours=24, on_label=None):
+    """Re-check every full scan older than min_age_hours and write a 1-day
+    outcome label; then, for coins that survived day one, write 3- and 7-day
+    labels when those horizons arrive. Survivors are rare, so the extra reads
+    are a few dozen a day."""
+    from . import features
+    pending = dataset.unlabeled_scans(min_age_hours, cfg["data_dir"])
+    quick = dict(cfg, social=False, fast=True)
+    n = 0
+    written = []
+    for scan in pending:
+        raw, _ = sources.collect(scan["mint"], quick)
+        now = features.build(scan["mint"], raw)
+        outcome = dataset.judge_outcome(scan, now)
+        if outcome:
+            dataset.add_label(scan["mint"], outcome, "autolabel", cfg["data_dir"],
+                              price_now=now.get("price_usd"), liquidity_now=now.get("liquidity_usd"))
+            written.append({"kind": "label", "t": time.time(), "mint": scan["mint"], "horizon_days": 1, "outcome": outcome,
+                            "price_now": now.get("price_usd"), "liquidity_now": now.get("liquidity_usd")})
+            n += 1
+    for horizon in (3, 7):
+        for scan in dataset.scans_due_for_horizon(horizon, cfg["data_dir"])[:60]:
+            raw, _ = sources.collect(scan["mint"], quick)
+            now = features.build(scan["mint"], raw)
+            outcome = dataset.judge_outcome(scan, now)
+            if outcome:
+                dataset.add_label(scan["mint"], outcome, "autolabel", cfg["data_dir"],
+                                  price_now=now.get("price_usd"), liquidity_now=now.get("liquidity_usd"), horizon_days=horizon)
+                written.append({"kind": "label", "t": time.time(), "mint": scan["mint"], "horizon_days": horizon, "outcome": outcome,
+                                "price_now": now.get("price_usd"), "liquidity_now": now.get("liquidity_usd")})
+                n += 1
+    if on_label:
+        for ev in written:
+            on_label(ev)
+    return n
+
+
+def autolabel_probes(rpc, data_dir, min_age_hours=24, on_label=None):
+    """Label every probed launch older than min_age_hours by one batched curve
+    read: complete -> graduated, otherwise not_graduated. Emits a final probe
+    event per launch so curve positions in the book close at day end."""
+    mints = dataset.unlabeled_probe_mints(min_age_hours, data_dir)
+    n = 0
+    for i in range(0, len(mints), 100):
+        chunk = mints[i:i + 100]
+        curves = chain.get_bonding_curves(rpc, chunk)
+        for m in chunk:
+            c = curves.get(m)
+            if c is None:
+                dataset.add_probe_label(m, "gone", data_dir)
+            elif c.get("complete"):
+                dataset.add_probe_label(m, "graduated", data_dir, final_sol=c.get("sol_in_curve"), final_progress=100.0)
+            else:
+                dataset.add_probe_label(m, "not_graduated", data_dir, final_sol=c.get("sol_in_curve"), final_progress=c.get("progress_pct"))
+            n += 1
+            if on_label:
+                on_label({"kind": "probe", "t": time.time(), "mint": m, "t_minutes": 1440, "curve": c or {"exists": False}, "created_at": None})
+        time.sleep(0.5)  # stay under per-second RPC limits on long label passes
+    return n

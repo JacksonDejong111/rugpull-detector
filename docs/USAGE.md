@@ -1,0 +1,239 @@
+# pumpscan
+
+Scores a pump.fun token on every scam/success signal the scanner can measure and
+prints a verdict, a risk score, and a heuristic outcome probability. Logs each
+scan so you can label outcomes later and train a real model on your own data.
+
+Works with zero API keys. Keys unlock deeper checks.
+
+## Install
+
+```
+pip install -r requirements.txt
+```
+
+## Let it find coins itself (watch mode)
+
+```
+pip install websocket-client
+python pumpscan.py watch
+```
+
+This runs forever and needs no input:
+
+1. Discovers every new launch and every migration from PumpPortal's free websocket
+   (`--poll` uses RugCheck's newest-tokens endpoint instead, no extra dependency).
+2. Probes each launch's bonding curve 2, 10 and 30 minutes after creation (`--at`) in
+   batches of 100 per RPC call, logging SOL raised, progress and the dev buy to
+   `data/probes.jsonl`. That alone is a labeled dataset of every launch within a day.
+3. Full-scans a launch once it meets your criteria at a probe: `--min-sol 3` (SOL in
+   the curve, default), `--min-progress`, `--max-dev-buy-sol`, or `--all`. Budget with
+   `--max-scans-per-hour` (default 60). Graduated coins get a post-migration scan
+   20 minutes after they migrate, no criteria.
+4. Every hour, labels anything older than 24 hours: full scans by re-checking price and
+   liquidity, probed launches by one batched curve read (graduated / not).
+
+Then `python train.py` fits three models (probe-level graduation, pre-graduation,
+post-graduation) and `scan` reports their probabilities. Re-run `train.py` weekly;
+the research shows these models decay within weeks as the platform and the scammers
+change.
+
+With `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` set it also sends an alert for every
+full scan at or under `--notify-max-risk` (default 45), a note when a scanned coin
+graduates, a daily summary, and the result of the daily model refit (`--retrain-hours`,
+needs scikit-learn). Bot setup: message @BotFather, /newbot, copy the token; send the bot
+a message, open https://api.telegram.org/bot<TOKEN>/getUpdates and copy the chat id.
+
+## Running it on a VPS
+
+On a fresh Ubuntu droplet, as root, from the unzipped folder:
+
+```
+bash deploy/setup.sh
+nano /opt/pumpscan/.env        # paste your Helius and Telegram values
+systemctl start pumpscan
+tail -f /opt/pumpscan/watch.log
+```
+
+`deploy/pumpscan.service` runs `watch --max-scans-per-hour 20`, restarts on crashes and
+starts on boot. Data lives in `/opt/pumpscan/data/` as append-only JSONL, so restarts
+lose nothing and you can `scp` the folder home to train or inspect it. Useful:
+`systemctl status pumpscan`, `systemctl restart pumpscan`, `journalctl -u pumpscan`.
+
+## Scan a token
+
+```
+python pumpscan.py scan <mint>
+python pumpscan.py scan <mint> --json          # full feature dump
+python pumpscan.py scan <mint> --fast          # skip the slow chain walk (bundles, creator age)
+python pumpscan.py scan <mint> --no-social     # skip website / telegram / X lookups
+python pumpscan.py rules                       # list every rule and its weight
+```
+
+A full scan on the public RPC takes 15-30 seconds because the chain walk (bundle and
+sniper detection, early-buyer balances, creator age) is paced to the public limit of
+100 requests per 10 seconds. `--fast` skips that walk and finishes in a few seconds;
+a Helius key makes the full scan fast.
+
+Optional environment variables:
+
+```
+SOLANA_RPC_URL          default public mainnet RPC (100 req / 10 s, fine for a few scans)
+HELIUS_API_KEY          uses Helius RPC (10 rps free) and counts holders exactly
+SOLANATRACKER_API_KEY   bundlers / snipers / insiders / deployer history (Starter plan, ~15 EUR/mo)
+X_BEARER_TOKEN          X account age, followers, and whether it mentions the token (Basic tier)
+PUMPSCAN_DATA_DIR       where scans and labels are stored (default ./data)
+```
+
+## What it reads
+
+Free, no key:
+
+- DexScreener: price, market cap, liquidity, buys/sells, volume, price change, pair ages, paid-profile and boost orders
+- RugCheck: risk labels, normalised score, top holders with insider flags, insider networks, LP lock %, holder count, creator, token extensions
+- GoPlus: mint/freeze/metadata authorities, Token-2022 flags, top-10 holders, pool burn %
+- Jupiter price v3: USD price, creation time, SOL price
+- Solana RPC: mint account, bonding curve account (progress, reserves, creator, quote mint, Mayhem flag), top 20 token accounts with pool accounts excluded, creator balance, creation-slot buys (bundles), next-slot buys (snipers), how much the early buyers still hold, creator wallet age
+- On-chain metadata JSON: twitter / telegram / website as pump.fun wrote them
+- t.me/s/ preview page: Telegram subscriber count
+- RDAP: website domain registration date
+
+pump.fun's own frontend API is attempted but is Cloudflare-gated for servers; when it
+fails the reply-count / King-of-the-Hill / livestream signals are simply reported as
+unchecked.
+
+## How the score works
+
+`scanner/scoring.py` holds ~60 rules. Each rule has:
+
+- `points`: added to the 0-100 risk score when it fires (negative = green flag)
+- `floor`: hard red flags (active mint/freeze authority, dangerous Token-2022
+  extensions, RugCheck rugged, unlocked LP after graduation) pin the score to a minimum
+- `lr`: a likelihood ratio applied to the outcome model
+
+The outcome model starts from a prior and multiplies in the likelihood ratios of every
+rule that fired:
+
+- on the curve: prior = P(graduate | virtual SOL reached), from Marino et al. 2026
+  (30 SOL 0.6%, 50 SOL 10%, 80 SOL 35%, 100 SOL 64%)
+- after graduation: prior = 15% chance of still being alive after the post-migration
+  window (MELT 2026: ~84% of migrated tokens crash soon after)
+
+Thresholds follow the vendor tables in the research report (Solana Tracker, Bubblemaps,
+Mobula, RugCheck, GMGN). The likelihood ratios are hand-set and should be treated as a
+starting point; the point of logging scans is to replace them.
+
+Verdicts: AVOID (>=70), HIGH RISK (>=45), SPECULATIVE (>=25), RELATIVELY CLEAN.
+
+## Building your own model
+
+Every `scan` appends to `data/scans.jsonl`. Later, label outcomes:
+
+```
+python pumpscan.py autolabel               # re-checks scans older than 24h and labels them
+python pumpscan.py label <mint> rugged     # or graduated / alive / faded / dead, by hand
+python train.py                            # fits logistic models once you have ~100 labels per stage
+```
+
+Labels: `graduated` (bonded after the scan), `alive` (graduated, liquidity >= $10k and
+price >= 50% of scan-time price), `faded` (graduated but below those marks), `rugged`
+(liquidity < $2k or price < 10% of scan-time), `dead` (never bonded, no trades). The
+autolabeler returns "undecided" rather than guessing when a re-check lacks data.
+
+`train.py` saves `data/model_probe.json`, `data/model_pregrad.json` and
+`data/model_postgrad.json`; `scan` automatically shows the trained probabilities next
+to the heuristic once they exist. The probe model is the first one you will have
+enough data for (a few days of `watch` gives thousands of labeled launches).
+
+Practical advice from the literature (see the report): split by time, not randomly;
+never use features that depend on the outcome window; judge by precision at the top
+of the ranking and by simulated P&L, not accuracy; retrain when pump.fun changes its
+rules (fees, Mayhem, holder rewards, USDC pairs all shifted the base rates in 2025-26).
+
+## Measuring instead of guessing: the paper book, the narrative detector, the wallet watch
+
+The watcher runs a multi-strategy paper book (`scanner/book.py`, `scanner/strategies.py`;
+`python3 pumpscan.py book`): every idea is a strategy that opens positions on probe,
+scan, migration or label events and is closed by the same events, net of pump.fun fees
+and slippage. Four weeks in, every long strategy on the curve is negative and the only
+positive lines are shorting the AVOIDs and (19 trades) `narrative_first`; the table is
+the place to look before believing any new rule.
+
+The narrative detector (`scanner/narrative.py`) scores every launch's name against
+on-platform name bursts (logged as features, measured as no edge once SOL at 2 minutes is
+known; the 11th+ copy of a burst is a mild negative) and against off-platform stories:
+Google Trends, CoinGecko trending, Reddit, Hacker News and the calendar below, matched on
+words that coin names rarely carry. `narrative:` Telegram lines, a full scan for any
+such coin with 1+ SOL, and the `narrative_first` paper strategy measure it live.
+
+### Wallet watch and grader
+
+Who is worth following is decided by what their coins did, not by a label
+(`scanner/wallets.py`):
+
+- **Recording.** Every full scan already walks a coin's first buyers (the bundle and
+  sniper window); those wallets are recorded against the coin. Every coin with 2+ SOL at
+  the 2-minute probe gets a trade tap for its next ~28 minutes (`subscribeTokenTrade`
+  on the PumpPortal socket, free) and its first 20 buyers plus any 1+ SOL buyer are
+  recorded too. Watched wallets' own buys are recorded as they happen.
+- **Grading.** When a coin's outcome arrives (probe label a day later, 1-day label),
+  every wallet early on it is scored: hit = crowd graduation or alive a day later, rug =
+  rugged/dead/gone. A wallet's grade is a shrunken hit rate over a trailing 30 days,
+  `(hits + base_rate x 10) / (n + 10)`, where base_rate is the measured hit rate of all
+  early buyers, so a 3-for-3 wallet sits below a 30-for-100 one and grades stay relative
+  to the market as it is now. Regraded daily; cold wallets slide off by themselves.
+- **Following.** The top 30 wallets with 5+ graded buys and a grade of at least twice the
+  base rate, plus your seeds, are subscribed on the live feed (`subscribeAccountTrade`).
+  A buy by one of them on a coin under 10 minutes old sends `wallet watch: <who> (12 of
+  40 early buys worked, grade 0.31) bought X 45 s after launch for 1.2 SOL`, queues a
+  full scan, marks the coin's probes (`watched_buys`, `watched_grade_max`,
+  `watched_first_age`) and opens a `wallet_follow` paper position at that trade's curve
+  price (30% stop, exit at 90% of graduation or 30 minutes; marked at the 2/10/30-minute
+  probes). At most 3 alerts per wallet per hour, one per coin.
+- **Seeds.** `data/callers.txt`, one wallet per line with an optional handle
+  (`<wallet> ansem`). Seeds alert on faith until they have 5 graded buys, then on record
+  only; a seed that proves bad stops alerting and leaves the list. To find seeds from the
+  chain: `python3 pumpscan.py seeds <mint> <mint> ...` prints the first-minute buyers of
+  those coins and the wallets common to two or more of them.
+- **Crews.** Wallets early on 10+ coins with a grade under half the base rate are
+  sniper/bundler bots: never followed, and `early_serial_losers` (how many of a coin's
+  first buyers are known crews) is a scan feature and an alert line.
+- `python3 pumpscan.py wallets` prints the grades and who is being followed;
+  `--no-wallets` disables all of it; `--wallet-top-k` and `--tap-min-sol` tune it.
+
+The grader finds wallets that are early on coins that work. It cannot tell a skilled
+wallet from one that knows it is watched and sells into its followers; the
+`wallet_follow` line in `book` is the only judge of that.
+
+### Manufactured market caps, the float at 30 minutes, calendar themes
+
+A `pool_pump` rule (AVOID, hard floor) catches the manufactured market caps: bonded
+within 3 minutes of creation and 5x+ the migration cap. On the recorded month it fires
+on 864 of the 876 self-bonded "$500k+" coins and on none of the 13 with a real curve.
+The 30-minute probe records `top10_circ_pct_30m` (share of the tokens sold held by the
+top 10 wallets) for coins with 5+ SOL, one holder read each, so the one curve-stage
+signal that separated graduates from dumps is measured on every coin that matters.
+`scanner/calendar_terms.txt` feeds dated themes (Thanksgiving, Christmas, New Year...)
+to the narrative detector in the days before each date. Being first to a theme is worth
+nothing (Halloween 2026: 1,319 launches, one ran, it was the 325th); the pick is what
+the 2- and 10-minute probes measure.
+
+## Extending
+
+- `scanner/sources.py`: add a fetcher, store under `raw[...]`
+- `scanner/features.py`: map it to a feature (None when missing)
+- `scanner/scoring.py`: add a `@rule(...)`; unknown features never fire a rule
+- `train.py`: add the feature name to `NUMERIC` or `BOOLEAN`
+
+Ideas not yet implemented: funding-source tracing for early buyers (shared funder =
+bundle), front-end vs bot trade share from instruction routing, Jito tip detection,
+X username-history checks, image/IPFS hash dedupe for copycats, creator profile
+checks through pump.fun's official API (api.pump.fun/v1, free key from
+developers.pump.fun: linked socials, isVerified, callout history), and a websocket
+listener (PumpPortal or logsSubscribe on the pump program) to scan every new mint
+automatically.
+
+## Limits
+
+This is a risk screen, not a buy signal. Most pump.fun tokens go to zero regardless of
+score, and scammers adapt to any public heuristic. Nothing here is financial advice.

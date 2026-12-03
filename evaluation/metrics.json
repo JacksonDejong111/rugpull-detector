@@ -1,0 +1,584 @@
+{
+ "dataset": {
+  "period": [
+   "2026-10-22",
+   "2026-11-16"
+  ],
+  "split": "2026-10-30",
+  "tokens_live_at_migration": 1864,
+  "dropped_already_drained": 4638,
+  "dropped_unjudged": 0,
+  "train_tokens": 1524,
+  "test_tokens": 340,
+  "train_rug_rate": 0.6824146981627297,
+  "test_rug_rate": 0.7029411764705882,
+  "label": "rugged = liquidity under $2k or price under 10% of scan price within 24h; not rug = alive, faded or graduated",
+  "population": "first scan within 60 min of migration with liquidity >= $5000 and market cap >= $10000",
+  "signals_available": 48,
+  "signals_never_observed": [
+   "creator_graduated_count",
+   "creator_signatures",
+   "curve_progress_pct",
+   "direct_buy_share",
+   "early_serial_losers",
+   "early_wallet_grade_max",
+   "early_wallet_graded_n",
+   "early_watched_wallets",
+   "entity_linked_pct",
+   "freeze_authority_revoked",
+   "funder_linked_pct",
+   "insider_pct",
+   "is_live",
+   "is_mayhem_mode",
+   "koth_reached",
+   "largest_cluster_pct",
+   "metadata_mutable",
+   "mint_authority_revoked",
+   "narr_first",
+   "narr_offplatform",
+   "narr_position",
+   "payer_linked_pct",
+   "reply_count",
+   "rugcheck_rugged",
+   "sol_in_curve",
+   "top10_circ_pct",
+   "top1_circ_pct",
+   "trades_per_sol",
+   "twitter_account_age_days",
+   "twitter_followers",
+   "twitter_mentions_token",
+   "virtual_sol_reserves_sol"
+  ]
+ },
+ "models": {
+  "logistic_all_signals": {
+   "roc_auc": 0.8078627946476656,
+   "pr_auc": 0.8961618264648219,
+   "brier": 0.15885595345633616,
+   "at_0.5": {
+    "threshold": 0.5,
+    "precision": 0.7907801418439716,
+    "recall": 0.9330543933054394,
+    "false_alarm_rate": 0.5841584158415841,
+    "f1": 0.856046065259117,
+    "tp": 223,
+    "fp": 59,
+    "fn": 16,
+    "tn": 42,
+    "flagged_share": 0.8294117647058824
+   },
+   "at_train_fpr_10": {
+    "threshold": 0.7740170347850691,
+    "precision": 0.8609865470852018,
+    "recall": 0.803347280334728,
+    "false_alarm_rate": 0.3069306930693069,
+    "f1": 0.8311688311688311,
+    "tp": 192,
+    "fp": 31,
+    "fn": 47,
+    "tn": 70,
+    "flagged_share": 0.6558823529411765
+   },
+   "n_features": 48
+  },
+  "logistic_structural_only": {
+   "roc_auc": 0.7467997845809686,
+   "pr_auc": 0.8484768940183125,
+   "brier": 0.18909022670531356,
+   "at_0.5": {
+    "threshold": 0.5,
+    "precision": 0.7533333333333333,
+    "recall": 0.9456066945606695,
+    "false_alarm_rate": 0.7326732673267327,
+    "f1": 0.8385899814471243,
+    "tp": 226,
+    "fp": 74,
+    "fn": 13,
+    "tn": 27,
+    "flagged_share": 0.8823529411764706
+   },
+   "at_train_fpr_10": {
+    "threshold": 0.7793328696600286,
+    "precision": 0.8178137651821862,
+    "recall": 0.8451882845188284,
+    "false_alarm_rate": 0.44554455445544555,
+    "f1": 0.831275720164609,
+    "tp": 202,
+    "fp": 45,
+    "fn": 37,
+    "tn": 56,
+    "flagged_share": 0.7264705882352941
+   },
+   "n_features": 35,
+   "excluded": [
+    "liq_to_mcap",
+    "liquidity_usd",
+    "migrated_minutes_ago",
+    "price_change_h1",
+    "price_change_h24",
+    "price_change_m5",
+    "price_vs_graduation",
+    "rugcheck_danger_count",
+    "rugcheck_score_normalised",
+    "txns_h1",
+    "vol_h1",
+    "vol_m5",
+    "vol_to_mcap_h24"
+   ]
+  },
+  "gradient_boosting_all_signals": {
+   "roc_auc": 0.8573677451427151,
+   "pr_auc": 0.9382882397212252,
+   "brier": 0.1428328017914129,
+   "at_0.5": {
+    "threshold": 0.5,
+    "precision": 0.828125,
+    "recall": 0.8870292887029289,
+    "false_alarm_rate": 0.43564356435643564,
+    "f1": 0.8565656565656565,
+    "tp": 212,
+    "fp": 44,
+    "fn": 27,
+    "tn": 57,
+    "flagged_share": 0.7529411764705882
+   },
+   "at_train_fpr_10": {
+    "threshold": 0.4271417622104802,
+    "precision": 0.8118081180811808,
+    "recall": 0.9205020920502092,
+    "false_alarm_rate": 0.504950495049505,
+    "f1": 0.8627450980392156,
+    "tp": 220,
+    "fp": 51,
+    "fn": 19,
+    "tn": 50,
+    "flagged_share": 0.7970588235294118
+   }
+  },
+  "rule_based_AVOID": {
+   "flag": "verdict == AVOID (risk score >= 70 or a hard floor)",
+   "threshold": 0.5,
+   "precision": 0.8333333333333334,
+   "recall": 0.12552301255230125,
+   "false_alarm_rate": 0.0594059405940594,
+   "f1": 0.21818181818181817,
+   "tp": 30,
+   "fp": 6,
+   "fn": 209,
+   "tn": 95,
+   "flagged_share": 0.10588235294117647,
+   "risk_score_roc_auc": 0.7046895066075646,
+   "risk_score_pr_auc": 0.8054497092112749,
+   "risk_score_brier": 0.3246555882352941
+  },
+  "always_flag": {
+   "threshold": 0.5,
+   "precision": 0.7029411764705882,
+   "recall": 1.0,
+   "false_alarm_rate": 1.0,
+   "f1": 0.8255613126079447,
+   "tp": 239,
+   "fp": 101,
+   "fn": 0,
+   "tn": 0,
+   "flagged_share": 1.0
+  }
+ },
+ "signal_importance_permutation_test_auc_drop": [
+  {
+   "signal": "top20_pct",
+   "auc_drop": 0.08941132606984552,
+   "sd": 0.013553306983681903
+  },
+  {
+   "signal": "bundle_wallets",
+   "auc_drop": 0.06446828783296747,
+   "sd": 0.012474618858112251
+  },
+  {
+   "signal": "liq_to_mcap",
+   "auc_drop": 0.020154107460955306,
+   "sd": 0.008387216048581989
+  },
+  {
+   "signal": "top1_pct",
+   "auc_drop": 0.019321430050954925,
+   "sd": 0.007755594097585876
+  },
+  {
+   "signal": "rugcheck_score_normalised",
+   "auc_drop": 0.017714072662496406,
+   "sd": 0.005118749023223129
+  },
+  {
+   "signal": "vol_to_mcap_h24",
+   "auc_drop": 0.01394423961224579,
+   "sd": 0.003265057664161797
+  },
+  {
+   "signal": "migrated_minutes_ago",
+   "auc_drop": 0.013231699739011582,
+   "sd": 0.005553630699221613
+  },
+  {
+   "signal": "early_still_held_pct",
+   "auc_drop": 0.010953229214134785,
+   "sd": 0.0016800265676065857
+  },
+  {
+   "signal": "liquidity_usd",
+   "auc_drop": 0.010849662372094959,
+   "sd": 0.006673651864791209
+  },
+  {
+   "signal": "is_holder_reward",
+   "auc_drop": 0.00913459546791503,
+   "sd": 0.0014059785291987387
+  },
+  {
+   "signal": "rugcheck_danger_count",
+   "auc_drop": 0.008728613447118772,
+   "sd": 0.0032977373880387004
+  },
+  {
+   "signal": "sells_h1",
+   "auc_drop": 0.00869961473134766,
+   "sd": 0.006806199796530958
+  },
+  {
+   "signal": "txns_h24",
+   "auc_drop": 0.008339202121048928,
+   "sd": 0.004076864504027515
+  },
+  {
+   "signal": "dev_holding_pct",
+   "auc_drop": 0.008223207257964294,
+   "sd": 0.00240269716567118
+  },
+  {
+   "signal": "txns_h1",
+   "auc_drop": 0.007717801068809827,
+   "sd": 0.005268075418176527
+  },
+  {
+   "signal": "dev_sold_pct",
+   "auc_drop": 0.005845312564729299,
+   "sd": 0.005801975329886673
+  },
+  {
+   "signal": "dev_sold_all",
+   "auc_drop": 0.005373047765027605,
+   "sd": 0.0034922051140550067
+  },
+  {
+   "signal": "buy_sell_ratio_h1",
+   "auc_drop": 0.005248767554579736,
+   "sd": 0.0038837449769908165
+  },
+  {
+   "signal": "price_change_h1",
+   "auc_drop": 0.004875926923236284,
+   "sd": 0.004452595702380274
+  },
+  {
+   "signal": "vol_h1",
+   "auc_drop": 0.004010108123783096,
+   "sd": 0.0021279636862456316
+  },
+  {
+   "signal": "top10_pct",
+   "auc_drop": 0.0034177057873151285,
+   "sd": 0.006162406382540234
+  },
+  {
+   "signal": "social_count",
+   "auc_drop": 0.0034011350925887696,
+   "sd": 0.001615690535195594
+  },
+  {
+   "signal": "same_symbol_pairs",
+   "auc_drop": 0.0032519988400513513,
+   "sd": 0.0019880733728148297
+  },
+  {
+   "signal": "buys_h1",
+   "auc_drop": 0.0030407224822901037,
+   "sd": 0.0023369379997686744
+  },
+  {
+   "signal": "vol_h24",
+   "auc_drop": 0.002891586229752685,
+   "sd": 0.002718288502014309
+  }
+ ],
+ "logistic_coefficients_standardized": [
+  {
+   "signal": "top20_pct",
+   "coef": -1.158350920725429
+  },
+  {
+   "signal": "top1_pct",
+   "coef": 0.938786214657308
+  },
+  {
+   "signal": "bundle_wallets",
+   "coef": 0.7505178460050956
+  },
+  {
+   "signal": "sells_h1",
+   "coef": 0.5819469191699552
+  },
+  {
+   "signal": "early_still_held_pct",
+   "coef": 0.5412557831875237
+  },
+  {
+   "signal": "top10_pct",
+   "coef": 0.5285304775271485
+  },
+  {
+   "signal": "rugcheck_score_normalised",
+   "coef": -0.44750247958612066
+  },
+  {
+   "signal": "liq_to_mcap",
+   "coef": -0.4230290051947957
+  },
+  {
+   "signal": "liquidity_usd",
+   "coef": 0.377334493009482
+  },
+  {
+   "signal": "txns_h1",
+   "coef": 0.37287145190315796
+  },
+  {
+   "signal": "txns_h24",
+   "coef": 0.3708373848570132
+  },
+  {
+   "signal": "dev_sold_all",
+   "coef": 0.36903396582094417
+  },
+  {
+   "signal": "lp_locked_pct",
+   "coef": -0.34157023481349147
+  },
+  {
+   "signal": "migrated_minutes_ago",
+   "coef": -0.33828425735360085
+  },
+  {
+   "signal": "age_minutes",
+   "coef": -0.3285545936857129
+  },
+  {
+   "signal": "dev_sold_pct",
+   "coef": -0.3138854145547148
+  },
+  {
+   "signal": "holder_count",
+   "coef": -0.29769783031116726
+  },
+  {
+   "signal": "vol_to_mcap_h24",
+   "coef": -0.27852995065252967
+  },
+  {
+   "signal": "rugcheck_danger_count",
+   "coef": -0.23398784840208883
+  },
+  {
+   "signal": "creator_token_count",
+   "coef": 0.23250903910415738
+  },
+  {
+   "signal": "buy_sell_ratio_h1",
+   "coef": 0.23221524666663637
+  },
+  {
+   "signal": "twitter_is_single_post",
+   "coef": -0.1974169575811853
+  },
+  {
+   "signal": "dev_holding_pct",
+   "coef": -0.19307812645499897
+  },
+  {
+   "signal": "vol_h24",
+   "coef": -0.18618317982275098
+  },
+  {
+   "signal": "vol_h1",
+   "coef": -0.18349916932005528
+  }
+ ],
+ "rug_rate_by_quartile_test": {
+  "top20_pct": [
+   {
+    "quartile": 1,
+    "n": 85,
+    "rug_rate": 0.7647058823529411
+   },
+   {
+    "quartile": 2,
+    "n": 85,
+    "rug_rate": 0.9294117647058824
+   },
+   {
+    "quartile": 3,
+    "n": 85,
+    "rug_rate": 0.5529411764705883
+   },
+   {
+    "quartile": 4,
+    "n": 85,
+    "rug_rate": 0.5647058823529412
+   }
+  ],
+  "bundle_wallets": [
+   {
+    "quartile": 1,
+    "n": 15,
+    "rug_rate": 0.6
+   },
+   {
+    "quartile": 2,
+    "n": 123,
+    "rug_rate": 0.5934959349593496
+   },
+   {
+    "quartile": 3,
+    "n": 24,
+    "rug_rate": 0.5833333333333334
+   },
+   {
+    "quartile": 4,
+    "n": 131,
+    "rug_rate": 0.9541984732824428
+   }
+  ],
+  "liq_to_mcap": [
+   {
+    "quartile": 1,
+    "n": 85,
+    "rug_rate": 0.7176470588235294
+   },
+   {
+    "quartile": 2,
+    "n": 85,
+    "rug_rate": 0.8823529411764706
+   },
+   {
+    "quartile": 3,
+    "n": 85,
+    "rug_rate": 0.788235294117647
+   },
+   {
+    "quartile": 4,
+    "n": 85,
+    "rug_rate": 0.4235294117647059
+   }
+  ],
+  "top1_pct": [
+   {
+    "quartile": 1,
+    "n": 85,
+    "rug_rate": 0.7764705882352941
+   },
+   {
+    "quartile": 2,
+    "n": 85,
+    "rug_rate": 0.7176470588235294
+   },
+   {
+    "quartile": 3,
+    "n": 85,
+    "rug_rate": 0.5294117647058824
+   },
+   {
+    "quartile": 4,
+    "n": 85,
+    "rug_rate": 0.788235294117647
+   }
+  ],
+  "rugcheck_score_normalised": [
+   {
+    "quartile": 3,
+    "n": 179,
+    "rug_rate": 0.6480446927374302
+   },
+   {
+    "quartile": 4,
+    "n": 91,
+    "rug_rate": 0.6923076923076923
+   }
+  ],
+  "vol_to_mcap_h24": [
+   {
+    "quartile": 1,
+    "n": 85,
+    "rug_rate": 0.7058823529411765
+   },
+   {
+    "quartile": 2,
+    "n": 85,
+    "rug_rate": 0.8
+   },
+   {
+    "quartile": 3,
+    "n": 85,
+    "rug_rate": 0.7411764705882353
+   },
+   {
+    "quartile": 4,
+    "n": 85,
+    "rug_rate": 0.5647058823529412
+   }
+  ],
+  "migrated_minutes_ago": [
+   {
+    "quartile": 1,
+    "n": 85,
+    "rug_rate": 0.7529411764705882
+   },
+   {
+    "quartile": 2,
+    "n": 85,
+    "rug_rate": 0.6941176470588235
+   },
+   {
+    "quartile": 3,
+    "n": 85,
+    "rug_rate": 0.7294117647058823
+   },
+   {
+    "quartile": 4,
+    "n": 85,
+    "rug_rate": 0.6352941176470588
+   }
+  ],
+  "early_still_held_pct": [
+   {
+    "quartile": 1,
+    "n": 72,
+    "rug_rate": 0.4861111111111111
+   },
+   {
+    "quartile": 2,
+    "n": 72,
+    "rug_rate": 0.7361111111111112
+   },
+   {
+    "quartile": 3,
+    "n": 72,
+    "rug_rate": 0.9166666666666666
+   },
+   {
+    "quartile": 4,
+    "n": 72,
+    "rug_rate": 0.9027777777777778
+   }
+  ]
+ }
+}

@@ -1,0 +1,17 @@
+# Calendar narratives: date, days-before it goes live, terms (comma separated).
+# A term is live from (date - days_before) through the day after the date and is fed to the
+# narrative detector as an off-platform story with source "calendar". It gets the same
+# treatment as a trending search: it only scores if coin names rarely carry the word.
+# Being first to a theme is worth nothing (Halloween 2026: 1,319 launches, one ran, it was
+# the 325th); the point is to make sure themed coins that draw a crowd get probed and scanned.
+2026-11-26 10 thanksgiving,turkey,pilgrim,gobble,stuffing
+2026-11-27 5 black friday,blackfriday,doorbuster
+2026-11-30 3 cyber monday,cybermonday
+2026-12-24 14 christmas,xmas,santa,grinch,elf,reindeer,rudolph,mistletoe,gingerbread,noel
+2026-12-31 7 new year,newyear,nye,countdown,resolution
+2027-01-01 2 2027
+2027-02-14 7 valentine,valentines,cupid
+2027-03-17 7 patrick,patricks,shamrock,leprechaun
+2027-04-01 3 april fools,aprilfools,fools
+2027-04-20 5 420
+2027-10-31 14 halloween,spooky,pumpkin,ghost,skeleton,witch,zombie

@@ -1,0 +1,51 @@
+# secrets and local configuration
+.env
+*.env
+!deploy/env.example
+callers.txt
+
+# raw and derived data: large, personal to a run, never committed
+data/
+!data/README.md
+*.jsonl
+*.db
+*.sqlite
+*.sqlite3
+*.pkl
+*.pickle
+*.parquet
+*.csv
+*.csv.gz
+exitstudy_cache/
+narrative_counts.json
+wallet_state.json
+wallet_events.jsonl
+paper_open.json
+book_open.json
+model*.json
+
+# logs and runtime state
+*.log
+logs/
+watch.log
+
+# archives
+*.tgz
+*.tar.gz
+*.zip
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+
+# editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

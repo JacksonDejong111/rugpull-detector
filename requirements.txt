@@ -1,0 +1,5 @@
+requests>=2.31
+websocket-client>=1.7     # watch mode (PumpPortal feed); optional, --poll works without it
+# optional, only for train.py:
+# scikit-learn>=1.4
+# numpy>=1.26

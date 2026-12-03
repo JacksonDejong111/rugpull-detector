@@ -1,0 +1,18 @@
+[Unit]
+Description=pumpscan watcher
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pumpscan
+WorkingDirectory=/opt/pumpscan
+EnvironmentFile=/opt/pumpscan/.env
+ExecStart=/opt/pumpscan/.venv/bin/python /opt/pumpscan/pumpscan.py watch --max-scans-per-hour 10 --max-scans-per-day 150 --min-sol 10 --early-max-txs 10 --rpc-daily-calls 14000 --paper --paper-stop 0.2
+Restart=always
+RestartSec=10
+StandardOutput=append:/opt/pumpscan/watch.log
+StandardError=append:/opt/pumpscan/watch.log
+
+[Install]
+WantedBy=multi-user.target
