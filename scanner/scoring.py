@@ -581,6 +581,14 @@ def _(f):
         (", top 10 hold %.1f%% across %s holders" % (f["top10_pct"], f.get("holder_count"))) if f.get("top10_pct") is not None else "")
 
 
+@rule("known_crews", "holders", 8, 0.8, "One or more of the first buyers is a wallet the grader has seen early on 10+ coins with almost none surviving: a sniper/bundler crew. Provisional weight until measured by the weekly evaluation.")
+def _(f):
+    v = f.get("early_serial_losers")
+    if v is None:
+        return None, ""
+    return v >= 1, "%d crew wallet%s among the first buyers" % (v, "" if v == 1 else "s")
+
+
 @rule("late_copy", "social", 8, 0.75, "11th or later launch of a name that is bursting on pump.fun this hour (measured: 10.9% vs 15.0% crowd graduation at 10+ SOL).")
 def _(f):
     p = f.get("narr_position")

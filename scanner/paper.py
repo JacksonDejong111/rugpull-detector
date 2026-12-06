@@ -70,8 +70,13 @@ class PaperTrader:
                  allowed_verdicts=("RELATIVELY CLEAN", "SPECULATIVE"), entry_check_minutes=(10,),
                  stop_loss=0.30, grad_exit_discount=0.9, max_hold_minutes=120, max_open=5, max_daily_sol=3.0,
                  halt_after_losses=20, telegram=None, watch_min_sol=10.0, entry_minutes=10.0, exit_tick=5.0,
-                 exit_rpc=None, entry_rpc=None, max_bundled=30.0, max_dev=10.0):
+                 exit_rpc=None, entry_rpc=None, max_bundled=30.0, max_dev=10.0, mode="narrative", narr_min_score=2.0):
         self.data_dir = data_dir
+        # mode: "narrative" enters at the 2-minute probe when the name matches a live off-platform story
+        # (the one entry rule that beat its control: 7 bonds in 65 vs 2.5 expected, p=0.015);
+        # "curve" is the retired 10-minute momentum rule (93 trades, -0.09 per SOL), kept for replays.
+        self.mode = mode
+        self.narr_min_score = narr_min_score
         self.stake = stake_sol
         self.min_sol = min_sol
         self.max_top10_circ = max_top10_circ
@@ -176,15 +181,31 @@ class PaperTrader:
         self.note_scan(result)
         return None
 
-    def note_probe(self, mint, t_minutes, curve, created_at, symbol=None, now=None):
-        """Called for every probe the watcher makes. A 2-minute probe with
-        enough SOL raised registers the coin as a candidate."""
+    def note_probe(self, mint, t_minutes, curve, created_at, symbol=None, now=None, narr=None):
+        """Called for every probe the watcher makes. In curve mode a 2-minute
+        probe with enough SOL raised registers the coin as a candidate for the
+        10-minute entry; in narrative mode a 2-minute probe of a coin whose name
+        matches a live off-platform story is entered on the spot."""
         now = now or time.time()
         if t_minutes != 2 or not curve or not curve.get("exists") or curve.get("complete"):
             return
         if curve.get("quote") != "SOL" or curve.get("mayhem"):
             return
         sol = curve.get("sol_in_curve") or 0.0
+        if self.mode == "narrative":
+            narr = narr or {}
+            if (narr.get("narr_score") or 0) < self.narr_min_score or not narr.get("narr_offplatform_terms"):
+                return
+            if sol < self.min_sol:
+                return self._skip("sol below min")
+            with self._lock:
+                if mint in self.open or any(t["mint"] == mint for t in self.closed):
+                    return
+            cand = {"created_at": created_at, "sol_at_2m": sol, "symbol": symbol, "entry_reason": "narrative",
+                    "narr_terms": narr.get("narr_offplatform_terms"), "narr_sources": narr.get("narr_offplatform_sources"),
+                    "narr_term": narr.get("narr_term"), "narr_position": narr.get("narr_position")}
+            self.stats["candidates"] = self.stats.get("candidates", 0) + 1
+            return self._open_position(mint, cand, curve, now, info={}, t10=None, sol=sol)
         if sol < self.watch_min_sol:
             return
         with self._lock:
@@ -265,6 +286,9 @@ class PaperTrader:
             return self._skip("holder read failed")
         if t10 is not None and t10 >= self.max_top10_circ:
             return self._skip("float concentrated")
+        return self._open_position(mint, cand, curve, now, info, t10, sol)
+
+    def _open_position(self, mint, cand, curve, now, info, t10, sol):
         day = time.strftime("%Y-%m-%d", time.gmtime(now))
         if day != self.day:
             self.day, self.deployed_today = day, 0.0
@@ -284,17 +308,21 @@ class PaperTrader:
                 "p_outcome": info.get("p"), "model_p": info.get("model_p"), "top10_circ": t10,
                 "bundled": info.get("bundled"), "dev": info.get("dev"),
                 "stop_price": entry_price * (1 - self.stop_loss), "fees_sol": PRIORITY_FEE_SOL, "high_price": entry_price,
+                "entry_reason": cand.get("entry_reason", "curve"), "narr_terms": cand.get("narr_terms"),
+                "narr_sources": cand.get("narr_sources"), "narr_term": cand.get("narr_term"), "narr_position": cand.get("narr_position"),
             }
             self.open[mint] = pos
             self.deployed_today += self.stake
             self.stats["entries"] += 1
             self._save_open()
-        _log("BUY %s %s %.3f SOL at %.3g SOL/token (%.1f SOL in curve, was %.1f at 2m, verdict %s, top10 %s%%)" % (
-            mint, pos["symbol"] or "", self.stake, entry_price, sol, cand["sol_at_2m"], info.get("verdict") or "unscanned",
+        why = ("story '%s' on %s" % (", ".join(cand.get("narr_terms") or []), ", ".join(cand.get("narr_sources") or []))
+               if cand.get("entry_reason") == "narrative" else (info.get("verdict") or "unscanned"))
+        _log("BUY %s %s %.3f SOL at %.3g SOL/token (%.1f SOL in curve, was %.1f at 2m, %s, top10 %s%%)" % (
+            mint, pos["symbol"] or "", self.stake, entry_price, sol, cand["sol_at_2m"], why,
             "%.0f" % t10 if t10 is not None else "?"))
         if self.telegram:
             self.telegram.send("paper BUY %s %s\n%.2f SOL at %.1f SOL raised (%.1f at 2m), %s\nhttps://pump.fun/coin/%s" % (
-                pos["symbol"] or "", mint, self.stake, sol, cand["sol_at_2m"], info.get("verdict") or "unscanned", mint))
+                pos["symbol"] or "", mint, self.stake, sol, cand["sol_at_2m"], why, mint))
         return pos
 
     # --- exit --------------------------------------------------------------------------------
@@ -383,6 +411,29 @@ class PaperTrader:
             return 0.0
         return sum(1 for t in self.closed if t["pnl_sol"] > 0) / len(self.closed)
 
+    # the decision rule, fixed on 5 Dec 2026 before the test started
+    TEST_ENTRIES = 100
+    TEST_MIN_BONDS = 8
+
+    def narrative_test(self):
+        """Status of the pre-registered narrative test: over the first 100 narrative
+        entries, at least 8 bonds and a positive EV after dropping the best trade,
+        or the rule is retired with the others."""
+        rows = [t for t in self.closed if t.get("entry_reason") == "narrative"]
+        if not rows:
+            return "narrative test: 0 of %d entries closed" % self.TEST_ENTRIES
+        rows = rows[: self.TEST_ENTRIES]
+        rets = sorted(t["ret"] for t in rows)
+        bonds = sum(1 for t in rows if t["exit"] == "graduated")
+        ev = sum(rets) / len(rets)
+        ev_wo = sum(rets[:-1]) / (len(rets) - 1) if len(rets) > 1 else ev
+        if len(rows) < self.TEST_ENTRIES:
+            status = "undecided"
+        else:
+            status = "PASSED" if bonds >= self.TEST_MIN_BONDS and ev_wo > 0 else "FAILED"
+        return "narrative test: %d of %d entries, %d bonds (need %d), EV %+.3f, EV without best %+.3f -> %s" % (
+            len(rows), self.TEST_ENTRIES, bonds, self.TEST_MIN_BONDS, ev, ev_wo, status)
+
     def summary(self):
         n = len(self.closed)
         if not n:
@@ -392,6 +443,6 @@ class PaperTrader:
         exits = {}
         for t in self.closed:
             exits[t["exit"]] = exits.get(t["exit"], 0) + 1
-        return "paper: %d trades, hit %.0f%%, total %+.3f SOL, EV/SOL %+.3f, median %+.0f%%, exits %s, %d open, %d candidates%s" % (
+        return "paper: %d trades, hit %.0f%%, total %+.3f SOL, EV/SOL %+.3f, median %+.0f%%, exits %s, %d open, %d candidates%s\n%s" % (
             n, 100 * self.hit_rate(), self.stats["pnl_sol"], self.stats["pnl_sol"] / (n * self.stake),
-            100 * rets[n // 2], exits, len(self.open), len(self.candidates), " HALTED" if self.halted else "")
+            100 * rets[n // 2], exits, len(self.open), len(self.candidates), " HALTED" if self.halted else "", self.narrative_test())

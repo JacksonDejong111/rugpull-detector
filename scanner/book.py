@@ -118,6 +118,12 @@ class Book:
         if not strats:
             return
         t = ev["t"]
+        if ev["kind"] == "scan" and "pool_pump" in (ev.get("fired") or []):
+            # the pool is being pumped by its owner: whatever price it prints is not one you could sell into
+            for s in strats:
+                pos = self.open_pos.get((s, mint))
+                if pos:
+                    pos["manufactured"] = True
         if ev["kind"] == "probe":
             c = ev["curve"]
             for s in strats:
@@ -162,8 +168,11 @@ class Book:
 
     # --- reporting -----------------------------------------------------------------------
 
-    def summary(self, strategy=None):
+    def summary(self, strategy=None, include_manufactured=False):
         rows = [t for t in self.closed if strategy is None or t["strategy"] == strategy]
+        manufactured = sum(1 for t in rows if t.get("manufactured"))
+        if not include_manufactured:
+            rows = [t for t in rows if not t.get("manufactured")]
         if not rows:
             return None
         rets = [t["ret"] for t in rows]
@@ -179,19 +188,23 @@ class Book:
         return {"n": len(rows), "hit": wins / len(rows), "ev": statistics.mean(rets), "median": statistics.median(rets),
                 "p90": sorted(rets)[int(len(rets) * 0.9)], "worst_streak": worst, "exits": exits,
                 "open": self.open_count(strategy) if strategy else len(self.open_pos),
-                "mean_max_gain": statistics.mean(t.get("max_gain", 0) for t in rows)}
+                "mean_max_gain": statistics.mean(t.get("max_gain", 0) for t in rows),
+                "ev_without_best": statistics.mean(sorted(rets)[:-1]) if len(rets) > 1 else None,
+                "manufactured": manufactured}
 
     def report(self):
         names = sorted(set(t["strategy"] for t in self.closed) | set(s for s, _ in self.open_pos))
-        lines = ["%-26s %5s %5s %8s %8s %8s %6s  %s" % ("strategy", "n", "hit", "EV/SOL", "median", "peak", "open", "exits")]
+        lines = ["%-26s %5s %5s %8s %9s %8s %6s  %s" % ("strategy", "n", "hit", "EV/SOL", "EV-best", "median", "open", "exits")]
         for n in names:
             s = self.summary(n)
             if not s:
-                lines.append("%-26s %5d %5s %8s %8s %8s %6d" % (n, 0, "-", "-", "-", "-", self.open_count(n)))
+                lines.append("%-26s %5d %5s %8s %9s %8s %6d" % (n, 0, "-", "-", "-", "-", self.open_count(n)))
                 continue
-            lines.append("%-26s %5d %4.0f%% %+7.3f %+7.0f%% %+7.0f%% %6d  %s" % (
-                n, s["n"], 100 * s["hit"], s["ev"], 100 * s["median"], 100 * s["mean_max_gain"], s["open"],
-                ",".join("%s=%d" % kv for kv in sorted(s["exits"].items()))))
+            lines.append("%-26s %5d %4.0f%% %+7.3f %+8.3f %+7.0f%% %6d  %s%s" % (
+                n, s["n"], 100 * s["hit"], s["ev"], s["ev_without_best"] if s["ev_without_best"] is not None else 0.0,
+                100 * s["median"], s["open"], ",".join("%s=%d" % kv for kv in sorted(s["exits"].items())),
+                (" (+%d on manufactured prices, excluded)" % s["manufactured"]) if s["manufactured"] else ""))
+        lines.append("EV-best = EV with the single best trade removed; positions on coins the pool_pump rule fired on are excluded.")
         return "\n".join(lines)
 
 

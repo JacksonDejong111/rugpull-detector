@@ -147,7 +147,7 @@ def cmd_watch(args):
             grad_exit_discount=args.paper_grad_exit, max_hold_minutes=args.paper_max_hold,
             max_open=args.paper_max_open, max_daily_sol=args.paper_daily_sol, telegram=Telegram(),
             watch_min_sol=args.paper_watch_min_sol, exit_tick=args.paper_exit_tick,
-            exit_rpc=exit_rpc, entry_rpc=entry_rpc,
+            exit_rpc=exit_rpc, entry_rpc=entry_rpc, mode=args.paper_mode,
         )
     w = watch.Watcher(
         cfg, checks=checks, min_sol=args.min_sol, min_progress=args.min_progress,
@@ -224,6 +224,16 @@ def cmd_paper_report(args):
     if not p.closed:
         return
     import statistics
+    narr = [t for t in p.closed if t.get("entry_reason") == "narrative"]
+    if narr:
+        print("narrative entries (%d): bonds %d, EV %+.3f; by story source:" % (
+            len(narr), sum(1 for t in narr if t["exit"] == "graduated"), statistics.mean(t["ret"] for t in narr)))
+        by_src = {}
+        for t in narr:
+            for src in (t.get("narr_sources") or ["?"]):
+                by_src.setdefault(src, []).append(t)
+        for src, ts in sorted(by_src.items(), key=lambda kv: -len(kv[1])):
+            print("  %-14s n=%3d bonds %2d EV %+.3f" % (src, len(ts), sum(1 for t in ts if t["exit"] == "graduated"), statistics.mean(t["ret"] for t in ts)))
     rets = [t["ret"] for t in p.closed]
     print("trades %d | mean %+.1f%% | median %+.1f%% | best %+.0f%% | worst %+.0f%%" % (
         len(rets), 100 * statistics.mean(rets), 100 * statistics.median(rets), 100 * max(rets), 100 * min(rets)))
@@ -298,6 +308,7 @@ def main(argv=None):
     w.add_argument("--paper-min-sol", type=float, default=30.0)
     w.add_argument("--paper-max-top10", type=float, default=60.0, help="skip if top 10 wallets hold >= this %% of the float")
     w.add_argument("--paper-min-buy-sell", type=float, default=1.2)
+    w.add_argument("--paper-mode", choices=("narrative", "curve"), default="narrative", help="narrative: enter at 2 min on a live off-platform story (the pre-registered test); curve: the retired 10-minute momentum rule")
     w.add_argument("--paper-stop", type=float, default=0.30)
     w.add_argument("--paper-grad-exit", type=float, default=0.9, help="fraction of graduation price realised on a graduation exit")
     w.add_argument("--paper-max-hold", type=float, default=120, help="minutes before a timeout exit")

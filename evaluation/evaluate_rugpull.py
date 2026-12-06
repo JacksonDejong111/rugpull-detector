@@ -324,29 +324,44 @@ def chart_rate_over_time(rows, split_ts, path):
 
 # ---------------------------------------------------------------- main
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--data-dir", default=os.environ.get("PUMPSCAN_DATA_DIR", "data"))
-    ap.add_argument("--split", default="2026-10-30", help="UTC date; scans from this date on are the test set")
-    ap.add_argument("--min-liquidity", type=float, default=5000.0, help="USD liquidity at scan time to count as live")
-    ap.add_argument("--min-mcap", type=float, default=10000.0)
-    ap.add_argument("--max-migrated-min", type=float, default=60.0, help="use the first scan within this many minutes of migration")
-    ap.add_argument("--target-fpr", type=float, default=0.10, help="operating point: false-alarm rate budget, chosen on the training set")
-    ap.add_argument("--charts", default=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "charts"))
-    ap.add_argument("--out", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "metrics.json"))
-    a = ap.parse_args()
-    os.makedirs(a.charts, exist_ok=True)
+class Args:
+    def __init__(self, **kw):
+        self.data_dir = kw.get("data_dir", "data"); self.split = kw.get("split", "auto")
+        self.min_liquidity = kw.get("min_liquidity", 5000.0); self.min_mcap = kw.get("min_mcap", 10000.0)
+        self.max_migrated_min = kw.get("max_migrated_min", 60.0); self.target_fpr = kw.get("target_fpr", 0.10)
+        self.charts = kw.get("charts"); self.out = kw.get("out"); self.quiet = kw.get("quiet", False)
+
+
+def one_line(results, label="held-out rug detection"):
+    """The weekly Telegram line: how the detector did on the most recent tokens."""
+    d = results["dataset"]
+    m = results["models"]["logistic_all_signals"]
+    k = [k for k in m if k.startswith("at_train_fpr_")][0]
+    a = m[k]
+    return "%s: %d test tokens (%s on), rug rate %.0f%%, AUC %.2f; at the training threshold precision %.0f%% recall %.0f%% false alarms %.0f%% (budget %s%%)" % (
+        label, d["test_tokens"], d["split"], 100 * d["test_rug_rate"], m["roc_auc"], 100 * a["precision"], 100 * a["recall"],
+        100 * a["false_alarm_rate"], k.split("_")[-1])
+
+
+def run(a):
+    """Run the evaluation; returns the results dict (None if there is not enough data)."""
+    if a.split == "auto":
+        a.split = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=7)).strftime("%Y-%m-%d")
+    if a.charts:
+        os.makedirs(a.charts, exist_ok=True)
     split_ts = datetime.datetime.strptime(a.split, "%Y-%m-%d").replace(tzinfo=datetime.timezone.utc).timestamp()
 
     rows, dropped = load(a.data_dir, a.min_liquidity, a.min_mcap, a.max_migrated_min)
     train_rows = [r for r in rows if r["t"] < split_ts]
     test_rows = [r for r in rows if r["t"] >= split_ts]
     if len(test_rows) < 50 or len(train_rows) < 200:
-        print("not enough rows: train %d test %d" % (len(train_rows), len(test_rows)))
-        return
+        if not a.quiet:
+            print("not enough rows: train %d test %d" % (len(train_rows), len(test_rows)))
+        return None
     y_tr = np.array([r["y"] for r in train_rows]); y_te = np.array([r["y"] for r in test_rows])
-    print("tokens: %d live at migration (%d dropped as already drained, %d unjudged); train %d (rug %.1f%%), test %d (rug %.1f%%)" % (
-        len(rows), dropped["not_live_at_scan"], dropped["unjudged"], len(train_rows), 100 * y_tr.mean(), len(test_rows), 100 * y_te.mean()))
+    if not a.quiet:
+        print("tokens: %d live at migration (%d dropped as already drained, %d unjudged); train %d (rug %.1f%%), test %d (rug %.1f%%)" % (
+            len(rows), dropped["not_live_at_scan"], dropped["unjudged"], len(train_rows), 100 * y_tr.mean(), len(test_rows), 100 * y_te.mean()))
 
     results = {"dataset": {
         "period": [_utc(rows[0]["t"]).strftime("%Y-%m-%d"), _utc(rows[-1]["t"]).strftime("%Y-%m-%d")],
@@ -430,6 +445,11 @@ def main():
         uni[k] = [{"quartile": q + 1, "n": int((buckets == q).sum()), "rug_rate": float(y_te[ok][buckets == q].mean())} for q in range(4) if (buckets == q).sum()]
     results["rug_rate_by_quartile_test"] = uni
 
+    if not a.charts:
+        if a.out:
+            with open(a.out, "w") as fh:
+                json.dump(results, fh, indent=1)
+        return results
     # charts
     m_main = results["models"]["logistic_all_signals"]["at_train_fpr_%d" % int(100 * a.target_fpr)]
     chart_confusion(m_main, os.path.join(a.charts, "confusion_matrix.png"),
@@ -446,11 +466,33 @@ def main():
     chart_calibration(y_te, p_te, os.path.join(a.charts, "calibration.png"))
     chart_rate_over_time(rows, split_ts, os.path.join(a.charts, "rug_rate_over_time.png"))
 
-    with open(a.out, "w") as fh:
-        json.dump(results, fh, indent=1)
-    print(json.dumps({k: v for k, v in results["models"].items()}, indent=1))
-    print("top signals:", [d["signal"] for d in results["signal_importance_permutation_test_auc_drop"][:10]])
-    print("wrote", a.out, "and charts to", a.charts)
+    if a.out:
+        with open(a.out, "w") as fh:
+            json.dump(results, fh, indent=1)
+    if not a.quiet:
+        print(json.dumps({k: v for k, v in results["models"].items()}, indent=1))
+        print("top signals:", [d["signal"] for d in results["signal_importance_permutation_test_auc_drop"][:10]])
+        print("wrote", a.out, "and charts to", a.charts)
+    return results
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data-dir", default=os.environ.get("PUMPSCAN_DATA_DIR", "data"))
+    ap.add_argument("--split", default="auto", help="UTC date; scans from this date on are the test set ('auto' = the last 7 days)")
+    ap.add_argument("--min-liquidity", type=float, default=5000.0, help="USD liquidity at scan time to count as live")
+    ap.add_argument("--min-mcap", type=float, default=10000.0)
+    ap.add_argument("--max-migrated-min", type=float, default=60.0, help="use the first scan within this many minutes of migration")
+    ap.add_argument("--target-fpr", type=float, default=0.10, help="operating point: false-alarm rate budget, chosen on the training set")
+    ap.add_argument("--charts", default=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "charts"))
+    ap.add_argument("--no-charts", action="store_true")
+    ap.add_argument("--out", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "metrics.json"))
+    ns = ap.parse_args()
+    a = Args(data_dir=ns.data_dir, split=ns.split, min_liquidity=ns.min_liquidity, min_mcap=ns.min_mcap,
+             max_migrated_min=ns.max_migrated_min, target_fpr=ns.target_fpr, charts=None if ns.no_charts else ns.charts, out=ns.out)
+    res = run(a)
+    if res:
+        print(one_line(res))
 
 
 if __name__ == "__main__":

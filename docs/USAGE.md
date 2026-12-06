@@ -218,6 +218,36 @@ to the narrative detector in the days before each date. Being first to a theme i
 nothing (Halloween 2026: 1,319 launches, one ran, it was the 325th); the pick is what
 the 2- and 10-minute probes measure.
 
+### What the book settled, and what is still being tested (5 Dec 2026)
+
+After 1,085 closed book positions and 93 paper trades: every curve-entry rule is
+negative at every entry size (live −0.09 per SOL; on four replayed weeks −0.07 to −0.31
+in every SOL bucket at both the 2- and 10-minute entries), no take-profit level rescues
+it on the recorded 5-second marks, and the two "positive" lines were artifacts:
+`ladder_avoid` was one manufactured pool pump marked at +6,377%, and `short_avoid`'s
++0.58 came from capping a short's loss at the stake (uncapped, the same 60 trades are
+−0.51). Both are fixed: shorts are uncapped in `net_return`, and positions on coins the
+`pool_pump` rule fires on are flagged `manufactured` and excluded from the book report,
+which now also prints EV with the best trade removed.
+
+The retired strategies are gone from `default_strategies()`; the book measures two things:
+
+- `narrative_first`: enter at the 2-minute probe when the name matches a live off-platform
+  story. 65 live entries bonded 7 times where the same entries without the filter would be
+  expected to bond 2.5 times (p = 0.015), but the EV (+0.22) is two trades. It now runs in
+  the paper trader with 5-second exits (`--paper-mode narrative`, 3+ SOL, 30% stop, 60-min
+  hold) under a decision rule fixed in advance: over the first 100 entries, at least 8
+  bonds and a positive EV after dropping the best trade, or it is retired. `paper-report`
+  and the daily summary print the status (`narrative test: 23 of 100 entries, ...`).
+- `wallet_follow`: a graded wallet's buy, priced from a curve read when the account feed
+  has no reserves. The grader's first 11 days found no wallet worth following and 19 crews;
+  `known_crews` is a provisional scoring rule until the weekly evaluation measures it.
+
+`evaluation/evaluate_rugpull.py` is the held-out rug-detection evaluation (time split,
+precision / recall / false-alarm rate, charts). The weekly retrain runs it on the last 7
+days and sends one line to Telegram, so the operating threshold is checked against the
+current market rather than the one it was fitted on.
+
 ## Extending
 
 - `scanner/sources.py`: add a fetcher, store under `raw[...]`

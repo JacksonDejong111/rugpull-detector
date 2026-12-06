@@ -160,9 +160,14 @@ links are near the bottom.
   1% of the time against 16%), but it postdates most of the training data and is dropped
   from this evaluation rather than evaluated on a handful of rows.
 - **Was any of this tradable?** A paper-trading harness (`scanner/book.py`) tested the
-  signals as entry rules under realistic fees. No rule was profitable net of fees over four
-  weeks, which is consistent with the detector's own result: it is good at saying what will
-  die, not at finding what will live. The repository makes no trading claims.
+  signals as entry rules under realistic fees. After 1,085 closed positions and 93 live
+  paper trades, no rule was profitable net of fees at any entry size, which is consistent
+  with the detector's own result: it is good at saying what will die, not at finding what
+  will live. The harness also caught two of its own mistakes worth recording: one
+  "winning" line was a single manufactured pool pump marked at +6,377%, and another had
+  capped a short's loss at the stake, turning a −0.51 line into +0.58 (both fixed; the
+  book now flags manufactured prices and prints EV with the best trade removed). The
+  repository makes no trading claims.
 
 ## What I'd do next
 

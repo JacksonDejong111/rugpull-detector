@@ -14,6 +14,7 @@ Probing:
 
 import json
 import os
+import sys
 import queue
 import threading
 import time
@@ -359,6 +360,15 @@ class Watcher:
             st = self.candidates[mint] = {"mint": mint, "created_at": now, "name": None, "symbol": None, "creator": None,
                                           "dev_buy_sol": None, "dev_buy_tokens": None, "pool": msg.get("pool"),
                                           "next_check": 0, "complete": False, "migrated_at": None, "post_scan_queued": False, "narr": None}
+        if not a.get("price"):
+            # the account feed does not carry the curve reserves; one read gives the price the follower would pay
+            try:
+                c = chain.get_bonding_curve(self.rpc, mint)
+                if c and c.get("exists") and not c.get("complete") and c.get("quote") == "SOL":
+                    from . import strategies as _S
+                    a["price"] = _S.curve_price_sol(c.get("sol_in_curve") or 0.0)
+            except Exception as e:
+                _log("wallet follow price read failed %s: %s" % (mint[:8], str(e)[:60]))
         st.setdefault("watched_buys", []).append({"wallet": a["wallet"], "grade": a["grade"], "n": a["n"], "age": a["age"], "sol": a["sol"], "t": now})
         self.stats["wallet_alerts"] = self.stats.get("wallet_alerts", 0) + 1
         try:
@@ -530,7 +540,7 @@ class Watcher:
                     _log("narrative rescore error: %s" % str(e)[:80])
             if self.paper:
                 try:
-                    self.paper.note_probe(st["mint"], t_minutes, curve, st["created_at"], st.get("symbol"), now)
+                    self.paper.note_probe(st["mint"], t_minutes, curve, st["created_at"], st.get("symbol"), now, narr=st.get("narr"))
                 except Exception as e:
                     _log("paper candidate error: %s" % str(e)[:80])
             sol_now = curve.get("sol_in_curve") or 0.0
@@ -650,6 +660,7 @@ class Watcher:
                 except Exception as e:
                     _log("wallet record error %s: %s" % (mint, str(e)[:80]))
             self.feed_book({"kind": "scan", "t": time.time(), "mint": mint, "reason": reason, "verdict": sc["verdict"],
+                            "fired": [r["id"] for r in (sc.get("fired") or [])],
                             "risk": sc["risk_score"], "features": f})
 
     def should_alert(self, result):
@@ -738,6 +749,19 @@ class Watcher:
                 json.dump({k: v for k, v in rep.items() if k != "text"}, fh, indent=1)
         except Exception as e:
             _log("evaluate error: %s" % str(e)[:120])
+        try:
+            sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "evaluation"))
+            import evaluate_rugpull
+            res = evaluate_rugpull.run(evaluate_rugpull.Args(data_dir=self.data_dir, split="auto", charts=None,
+                                                                out=os.path.join(self.data_dir, "rugpull_eval_latest.json"), quiet=True))
+            if res:
+                line = evaluate_rugpull.one_line(res, "held-out rug detection, last 7 days")
+                _log(line)
+                self.telegram.send(line)
+            else:
+                _log("held-out rug detection: not enough labeled tokens in the last 7 days yet")
+        except Exception as e:
+            _log("rug-pull evaluation error: %s" % str(e)[:120])
 
     def maybe_daily_summary(self, now):
         if self.last_daily is None:

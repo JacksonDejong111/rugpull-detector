@@ -263,21 +263,13 @@ class WalletFollow:
 
 
 def default_strategies():
+    """What the live book measures now. Retired on 5 Dec 2026 after 60-176 closed
+    trades each at -0.09 to -0.69 per SOL: CurveMomentum (both stops), CurveClean,
+    PostDumpSurvivor, DayTwoSurvivor, every VerdictLadder, and ShortAvoid (whose
+    +0.58 was a loss cap). The classes stay importable for replays."""
     return [
-        WalletFollow(),
         NarrativeFirst(),
-        CurveMomentum(),
-        CurveMomentum(stop=0.2),
-        CurveClean(),
-        CreatorReputation(),
-        PostDumpSurvivor(),
-        VerdictLadder("RELATIVELY CLEAN"),
-        VerdictLadder("SPECULATIVE"),
-        VerdictLadder("HIGH RISK"),
-        VerdictLadder("AVOID"),
-        ShortAvoid(),
-        DayTwoSurvivor(sell_horizon=3),
-        DayTwoSurvivor(sell_horizon=7),
+        WalletFollow(),
     ]
 
 
@@ -306,7 +298,9 @@ def net_return(gross, venue, side="long"):
     fee = CURVE_FEE if venue == "curve" else AMM_FEE
     cost = (1 - fee - SLIPPAGE) ** 2
     if side == "short":
-        gross = max(0.0, 2.0 - gross)  # short P&L mirrored, capped at a total loss
+        # a short's loss is not capped: a coin that goes 66x against you costs 65x the stake.
+        # (The cap that used to sit here turned a -0.51 line into +0.58; see docs.)
+        return (1.0 - gross) * cost - (1 - cost) - (2 * PRIORITY_FEE_SOL / 0.1 if venue == "curve" else 0.0)
     return gross * cost - 1 - (2 * PRIORITY_FEE_SOL / 0.1 if venue == "curve" else 0.0)
 
 
