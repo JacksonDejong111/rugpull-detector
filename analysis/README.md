@@ -1,8 +1,10 @@
 # analysis/
 
 One-off studies behind the "what didn't work" conclusions in the README and
-docs/HANDOFF.md. Each takes the data directory as its only argument and reads
-`probes.jsonl` and `probe_labels.jsonl` from it:
+docs/HANDOFF.md. Each takes the data directory as its argument and reads
+`probes.jsonl` and `probe_labels.jsonl` from it (`entry_scans.py` reads
+`paper_trades.jsonl` and `scans.jsonl`; `screen2m.py` takes an optional number of days
+to look back):
 
     python analysis/entry2m.py data
 
@@ -12,6 +14,8 @@ docs/HANDOFF.md. Each takes the data directory as its only argument and reads
 | `stop_bounds2.py` | the same by SOL-at-entry, growth since 2 min, SOL at 2 min and dev buy | negative in every bucket |
 | `entry_size.py` | curve entry at the 10-minute probe by SOL-in-curve bucket, 30% stop, realistic fills | negative in every bucket |
 | `entry2m.py` | the control for `narrative_first`: entry at the 2-minute probe by SOL bucket, no story filter, and the Poisson check on its 7 bonds in 65 entries | expected 2.5 bonds, p = 0.015 for 7 or more |
+| `screen2m.py` | does anything known for free at the 2-minute probe (the creator's other launches, repeats of the ticker, the creator's own buy, the story match) separate the launches that dump? On-time probes only | no, on the first 15 hours of on-time rows (9 Dec, 517 launches): repeat creators and repeat tickers die more often and also bond more often; a story match selected nothing |
+| `entry_scans.py` | would acting on the scanner's verdict at entry have changed the narrative paper test? Reads the record-only `narrative-entry` scans against the paper outcomes; the screen and the reading were fixed on 9 Dec before the first such scan | not known until the test's 100 entries are in |
 
 Conventions shared with `scanner/strategies.py`: curve price proportional to
 (30 + SOL)^2, graduation at 85 SOL exited at 0.9x the graduation price, 1.25% fee,

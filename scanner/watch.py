@@ -27,6 +27,11 @@ def _log(msg):
     print(time.strftime("%H:%M:%S"), chain.redact(msg), flush=True)
 
 
+# The reason on the scans.jsonl row of a scan taken because the paper trader entered a coin
+# on a story match. Such a scan is a record and nothing else: see Watcher._queue_entry_scan.
+ENTRY_SCAN_REASON = "narrative-entry"
+
+
 class PumpPortalFeed(threading.Thread):
     URL = "wss://pumpportal.fun/api/data"
 
@@ -167,9 +172,16 @@ class Watcher:
                  scan_all=False, max_scans_per_hour=60, tick=30, autolabel_every=3600,
                  post_migration_minutes=20, poll=False, on_scan=None,
                  notify_max_risk=45, notify_min_prob=0.05, notify_graduations=True, retrain_hours=24, telegram=None,
-                 paper=None, probe_late_s=60.0, label_max_age_days=7):
+                 paper=None, probe_late_s=60.0, label_max_age_days=7, entry_scans_per_day=40):
         self.cfg = cfg
         self.paper = paper  # PaperTrader or None
+        # Record-only scans of the coins the paper trader enters on a story match (see
+        # _queue_entry_scan). Each runs in its own thread; the main loop writes the row.
+        self.entry_scans_per_day = entry_scans_per_day
+        self._entry_scan_day = None
+        self._entry_scans_today = 0
+        self._entry_scan_threads = []
+        self._entry_scan_results = queue.Queue()
         # A probe read more than this many seconds after its slot is recorded with its
         # lateness and marks open positions, but is not a decision point: no paper entry,
         # no strategy entry, no narrative alert, no scan. The tick is 30 s, so 60 s is one
@@ -577,7 +589,9 @@ class Watcher:
                     _log("narrative rescore error: %s" % str(e)[:80])
             if self.paper and on_time:
                 try:
-                    self.paper.note_probe(st["mint"], t_minutes, curve, st["created_at"], st.get("symbol"), now, narr=st.get("narr"))
+                    pos = self.paper.note_probe(st["mint"], t_minutes, curve, st["created_at"], st.get("symbol"), now, narr=st.get("narr"))
+                    if isinstance(pos, dict) and pos.get("entry_reason") == "narrative":
+                        self._queue_entry_scan(st["mint"], now)   # after the entry, and never an input to it
                 except Exception as e:
                     _log("paper candidate error: %s" % str(e)[:80])
             sol_now = curve.get("sol_in_curve") or 0.0
@@ -720,6 +734,79 @@ class Watcher:
             self.feed_book({"kind": "scan", "t": time.time(), "mint": mint, "reason": reason, "verdict": sc["verdict"],
                             "fired": [r["id"] for r in (sc.get("fired") or [])],
                             "risk": sc["risk_score"], "features": f})
+
+    # --- record-only scans of narrative entries --------------------------------------------
+
+    def _queue_entry_scan(self, mint, now=None):
+        """Scan a coin the paper trader has just entered on a story match, to find out
+        afterwards whether the scanner's verdict at entry separates the entries that dump.
+
+        Record only. The entry has already been made and nothing reads the result back:
+        it is written to scans.jsonl with reason ENTRY_SCAN_REASON and that is all. No
+        alert, no follow-up scan, no paper-trader, book or wallet-grader input, and it
+        does not count against the hourly or daily scan budget, so the regular scans are
+        the ones they would have been. It runs in its own thread because a scan takes
+        30-60 s and the probe loop must not wait for it: a held loop makes probes late,
+        and a late 2-minute probe is not an entry. Skipped (and counted) when the RPC
+        budget left today is kept for probes, since a scan without its chain reads is
+        blanks, and past entry_scans_per_day."""
+        now = now or time.time()
+        if self.on_scan is None or not self.entry_scans_per_day:
+            return False
+        day = time.strftime("%Y-%m-%d", time.gmtime(now))
+        if day != self._entry_scan_day:
+            self._entry_scan_day, self._entry_scans_today = day, 0
+        budget_left = getattr(self.rpc, "budget_left", None)
+        why = None
+        if self._entry_scans_today >= self.entry_scans_per_day:
+            why = "%d already taken today" % self._entry_scans_today
+        elif budget_left is not None and not budget_left():
+            why = "the RPC budget left today is kept for probes"
+        if why:
+            self.stats["entry_scans_missed"] = self.stats.get("entry_scans_missed", 0) + 1
+            _log("entry scan %s skipped: %s" % (mint, why))
+            return False
+        self._entry_scans_today += 1
+        th = threading.Thread(target=self._entry_scan, args=(mint, time.time()), daemon=True)
+        self._entry_scan_threads.append(th)
+        th.start()
+        return True
+
+    def _entry_scan(self, mint, queued_at):
+        """Worker: run one scan and hand the result to the main loop."""
+        result, err = None, None
+        try:
+            result = self.on_scan(mint, self.cfg)
+            if not result:
+                err = "no result"
+        except Exception as e:
+            err = str(e)[:120] or type(e).__name__
+        self._entry_scan_results.put((mint, time.time() - queued_at, result, err))
+
+    def _drain_entry_scans(self):
+        """Main loop: write the rows of the entry scans that have finished."""
+        self._entry_scan_threads = [t for t in self._entry_scan_threads if t.is_alive()]
+        while True:
+            try:
+                mint, took, result, err = self._entry_scan_results.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                if err:
+                    raise RuntimeError(err)
+                # entry_scan_s: seconds from the entry to the end of the scan. A position that
+                # was closed sooner was scanned after its outcome and is not evidence.
+                dataset.log_scan(result, self.data_dir, ENTRY_SCAN_REASON, extra={"entry_scan_s": round(took, 1)})
+                self.stats["entry_scans"] = self.stats.get("entry_scans", 0) + 1
+                sc, f = result["score"], result["features"]
+                _log("scan %s %s | %s | risk %s | %s, recorded only, done %.0f s after entry" % (
+                    mint, f.get("symbol") or "", sc["verdict"], sc["risk_score"], ENTRY_SCAN_REASON, took))
+                failed = ["%s (%s)" % (k, v) for k, v in (result.get("sources") or {}).items() if v not in ("ok", "empty")]
+                if failed:
+                    _log("  sources failed: " + "; ".join(failed))
+            except Exception as e:
+                self.stats["entry_scans_missed"] = self.stats.get("entry_scans_missed", 0) + 1
+                _log("entry scan %s not recorded: %s" % (mint, str(e)[:120]))
 
     def should_alert(self, result):
         sc = result["score"]
@@ -918,6 +1005,7 @@ class Watcher:
                 pass
             except Exception as e:
                 _log("ingest error: %s" % str(e)[:120])
+            self._drain_entry_scans()
             if time.time() < next_tick:
                 continue
             next_tick = time.time() + self.tick_seconds

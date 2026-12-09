@@ -265,6 +265,14 @@ The retired strategies are gone from `default_strategies()`; the book measures t
   within 5 minutes of the launch's creation (amendment of 8 Dec 2026; `paper-report` lists
   the ones not counted). `paper-report` and the daily summary print the status
   (`narrative test: 3 of 100 entries, ... -> undecided; 5 not counted (...)`).
+  Since 9 Dec 2026 each of its entries is also scanned straight after it is made, in a
+  worker thread, and the result is written to `scans.jsonl` with reason `narrative-entry`
+  and `entry_scan_s` (seconds from the entry to the end of the scan). Nothing acts on it:
+  no alert, no follow-up, no input to the paper trader, the book or the wallet grader, and
+  it is outside the hourly and daily scan budgets (at most 40 a day, none when only the
+  probe reserve of the RPC budget is left). `python analysis/entry_scans.py data` reads
+  those rows against the outcomes; a scan that finished after the position closed is not
+  counted as evidence.
 - `wallet_follow`: a graded wallet's buy, priced from a curve read when the account feed
   has no reserves. The grader's first 11 days found no wallet worth following and 19 crews;
   `known_crews` is a provisional scoring rule until the weekly evaluation measures it.

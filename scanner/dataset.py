@@ -28,7 +28,7 @@ def _path(name, data_dir=None):
     return os.path.join(d, name)
 
 
-def log_scan(result, data_dir=None, reason=None):
+def log_scan(result, data_dir=None, reason=None, extra=None):
     row = {
         "scanned_at": int(time.time()),
         "mint": result["features"].get("mint"),
@@ -38,6 +38,8 @@ def log_scan(result, data_dir=None, reason=None):
         "verdict": result["score"]["verdict"],
         "outcome_probability": result["score"]["outcome_probability"],
     }
+    if extra:
+        row.update(extra)
     with open(_path("scans.jsonl", data_dir), "a") as fh:
         fh.write(json.dumps(row, default=str) + "\n")
 

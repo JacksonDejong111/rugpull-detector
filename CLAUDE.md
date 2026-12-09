@@ -14,7 +14,7 @@ or the paper trader.
 
 ## Layout
 
-- `scanner/watch.py`: the live loop. PumpPortal websocket feed, 2/10/30-minute bonding-curve probes, scan scheduling, day-later labels, trade taps, wallet watch, paper trader, daily summary, weekly retrain.
+- `scanner/watch.py`: the live loop. PumpPortal websocket feed, 2/10/30-minute bonding-curve probes, scan scheduling, record-only scans of narrative entries, day-later labels, trade taps, wallet watch, paper trader, daily summary, weekly retrain.
 - `scanner/sources.py`, `scanner/chain.py`: fetchers (DexScreener, RugCheck, GoPlus, Jupiter, Solana RPC) stored under `raw[...]`; RPC client, curve reads, early trades, `redact()` for keys.
 - `scanner/features.py`: ~150 features per token, `None` when unknown.
 - `scanner/scoring.py`: `@rule(id, group, points, lr, why, floor=None)`; 74+ rules into a 0-100 risk score, a verdict and likelihood ratios. `floor` pins the score (hard AVOID).
@@ -26,7 +26,7 @@ or the paper trader.
 - `evaluation/evaluate_rugpull.py`: the held-out evaluation (time split, precision / recall / false-alarm rate, charts, `metrics.json`); `run()` is also called by the weekly retrain.
 - `train.py`, `evaluate.py`, `backtest.py`, `replay.py`, `exitstudy.py`: models, drift checks, replays, the minute-candle exit study.
 - `analysis/`: the one-off studies behind the "what didn't work" conclusions; re-runnable on `data/`.
-- `deploy/`: `setup.sh`, `pumpscan.service`, `env.example`. `tests/`: 56 tests (4 need scikit-learn and are skipped without it).
+- `deploy/`: `setup.sh`, `pumpscan.service`, `env.example`. `tests/`: 59 tests (4 need scikit-learn and are skipped without it).
 - `docs/USAGE.md`: operator manual. `docs/research/`: findings with the numbers. `data/README.md`: file schemas.
 
 ## Commands
