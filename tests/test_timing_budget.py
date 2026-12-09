@@ -143,8 +143,10 @@ def test_one_scan_per_pass_keeps_the_probe_loop_turning(tmp_path):
     w.tick(now=t0 + 121, curves={m: curve(0.1, 0.1) for m in ("S1", "S2", "S3")})
     w.run_due_scans(now=t0 + 122, max_scans=1)
     assert len(scans) == 1 and len(w.scan_queue) == 2
-    w.run_due_scans(now=t0 + 123, max_scans=1)
-    w.run_due_scans(now=t0 + 124)                        # without the bound it drains the queue, as before
+    w.run_due_scans(now=t0 + 123)                        # a slot opens once a minute at 60 scans an hour: nothing yet
+    assert len(scans) == 1
+    w.run_due_scans(now=t0 + 182, max_scans=1)
+    w.run_due_scans(now=t0 + 242)
     assert sorted(scans) == ["S1", "S2", "S3"] and w.scan_queue == []
 
 

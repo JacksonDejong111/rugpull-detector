@@ -26,7 +26,7 @@ or the paper trader.
 - `evaluation/evaluate_rugpull.py`: the held-out evaluation (time split, precision / recall / false-alarm rate, charts, `metrics.json`); `run()` is also called by the weekly retrain.
 - `train.py`, `evaluate.py`, `backtest.py`, `replay.py`, `exitstudy.py`: models, drift checks, replays, the minute-candle exit study.
 - `analysis/`: the one-off studies behind the "what didn't work" conclusions; re-runnable on `data/`.
-- `deploy/`: `setup.sh`, `pumpscan.service`, `env.example`. `tests/`: 59 tests (4 need scikit-learn and are skipped without it).
+- `deploy/`: `setup.sh`, `pumpscan.service`, `env.example`. `tests/`: 64 tests (4 need scikit-learn and are skipped without it).
 - `docs/USAGE.md`: operator manual. `docs/research/`: findings with the numbers. `data/README.md`: file schemas.
 
 ## Commands

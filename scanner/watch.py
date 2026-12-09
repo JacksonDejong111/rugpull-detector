@@ -30,6 +30,7 @@ def _log(msg):
 # The reason on the scans.jsonl row of a scan taken because the paper trader entered a coin
 # on a story match. Such a scan is a record and nothing else: see Watcher._queue_entry_scan.
 ENTRY_SCAN_REASON = "narrative-entry"
+AT_MIGRATION_MAX_LATE_S = 900   # an "at-migration" scan that could not start within 15 minutes is not one: dropped, not run late
 
 
 class PumpPortalFeed(threading.Thread):
@@ -258,6 +259,7 @@ class Watcher:
         self.scanned = set()
         self.alerted = set()      # coins that got a Telegram alert; re-scanned at later checks
         self.hour_start = None
+        self._last_scan_start = None   # scans start one per _scan_gap()
         self.scans_this_hour = 0
         self.max_scans_per_day = cfg.get("max_scans_per_day") or 0
         self.scans_today = 0
@@ -340,7 +342,9 @@ class Watcher:
     def _queue_post_migration(self, st, now):
         """Two scans: one right at migration (features observed before the
         20-minute window the literature says decides survival, so a model
-        trained on it is honest) and one after the window (descriptive)."""
+        trained on it is honest) and one after the window (descriptive).
+        run_due_scans gives the first one the slots; with more migrations
+        than slots the second runs only when no migration is fresh."""
         if st["post_scan_queued"]:
             return
         st["post_scan_queued"] = True
@@ -652,24 +656,36 @@ class Watcher:
 
     # --- scanning ---------------------------------------------------------------------
 
+    def _scan_gap(self):
+        """Seconds between scan starts: the hourly and the daily budget spread evenly over the
+        clock, so that each slot can go to a coin that has just become due. Opening an hour's
+        slots together served a backlog, and the daily cap ended the day's scans hours early."""
+        gap = 3600.0 / self.max_scans_per_hour if self.max_scans_per_hour else 0.0
+        if self.max_scans_per_day:
+            gap = max(gap, 86400.0 / self.max_scans_per_day)
+        return gap
+
     def run_due_scans(self, now=None, max_late_seconds=3600, max_scans=None):
-        """Run the scans that are due. max_scans bounds how many one call may run: a scan takes
-        30-60 s and runs in the probe loop, so run() does one per pass and probes in between."""
+        """Start the scan that is due, if a slot is open. One scan starts per _scan_gap() and it
+        goes to the newest coin: a migration that has just happened first, then whatever else
+        became due most recently. Served oldest first, the at-migration scan ran a median of 55
+        minutes after the migration and two coins in three were already drained when read.
+        max_scans bounds how many one call may run (a scan takes 30-60 s and runs in the probe
+        loop, so run() does one per pass and probes in between)."""
         now = now or time.time()
         done = 0
         if self.hour_start is None or now - self.hour_start >= 3600:
             self.hour_start, self.scans_this_hour = now, 0
-        # A scan is a snapshot at a decision time; one that is an hour late is
-        # a different (and misleading) sample, so drop it instead of running it.
-        stale = [q for q in self.scan_queue if now - q[0] > max_late_seconds]
+        # A scan is a snapshot at a decision time; one that cannot start near that time is a
+        # different (and misleading) sample, so it is dropped instead of run late. The count is
+        # in the 5-minute report.
+        stale = [q for q in self.scan_queue
+                 if now - q[0] > (min(max_late_seconds, AT_MIGRATION_MAX_LATE_S) if q[2] == "at-migration" else max_late_seconds)]
         if stale:
             for q in stale:
                 self.scan_queue.remove(q)
             self.stats["dropped"] = self.stats.get("dropped", 0) + len(stale)
-            _log("dropped %d scans that were over an hour late (budget too small for the flow)" % len(stale))
         ready = [q for q in self.scan_queue if q[0] <= now]
-        # post-migration scans first: graduations are rare and the 20-minute
-        # window is the one the literature measures
         day = time.strftime("%Y-%m-%d", time.gmtime(now))
         if day != self.scan_day:
             self.scan_day, self.scans_today = day, 0
@@ -681,7 +697,12 @@ class Watcher:
                 self._last_scan_budget_log = now
                 _log("scans paused: the RPC budget left today is kept for probes; %d queued" % len(self.scan_queue))
             return
-        for q in sorted(ready, key=lambda q: (0 if q[2] in ("at-migration", "post-migration") else 1, q[0])):
+        gap = self._scan_gap()
+        # newest first: the at-migration scan is the one the rug model is tested on and is only
+        # that while the migration is minutes old; after it, whatever became due last
+        for q in sorted(ready, key=lambda q: (0 if q[2] == "at-migration" else 1, -q[0])):
+            if self._last_scan_start is not None and 0 <= now - self._last_scan_start < gap:
+                return
             if self.scans_this_hour >= self.max_scans_per_hour:
                 _log("scan budget for this hour used (%d); %d queued" % (self.max_scans_per_hour, len(self.scan_queue)))
                 return
@@ -691,19 +712,20 @@ class Watcher:
                 return
             done += 1
             self.scan_queue.remove(q)
-            _, mint, reason = q
+            due, mint, reason = q
+            self._last_scan_start = now     # a failed scan uses its slot too: a failing source must not burn through the queue
             try:
                 result = self.on_scan(mint, self.cfg)
-                dataset.log_scan(result, self.data_dir, reason)
+                dataset.log_scan(result, self.data_dir, reason, extra={"scan_late_s": round(now - due, 1)})
                 self.scans_this_hour += 1
                 self.scans_today += 1
                 self.stats["scans"] += 1
                 self.day_stats["scans"] += 1
                 sc = result["score"]
                 f = result["features"]
-                _log("scan %s %s | %s | risk %s | p(%s)=%.1f%% | %s" % (
+                _log("scan %s %s | %s | risk %s | p(%s)=%.1f%% | %s, %.0f s after it was due" % (
                     mint, f.get("symbol") or "", sc["verdict"], sc["risk_score"], sc["outcome_label"].split(" ")[0],
-                    sc["outcome_probability"] * 100, reason))
+                    sc["outcome_probability"] * 100, reason, now - due))
                 failed = ["%s (%s)" % (k, v) for k, v in (result.get("sources") or {}).items() if v not in ("ok", "empty")]
                 if failed:
                     _log("  sources failed: " + "; ".join(failed))

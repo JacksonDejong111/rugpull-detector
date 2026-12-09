@@ -28,8 +28,9 @@ This runs forever and needs no input:
    `data/probes.jsonl`. That alone is a labeled dataset of every launch within a day.
 3. Full-scans a launch once it meets your criteria at a probe: `--min-sol 3` (SOL in
    the curve, default), `--min-progress`, `--max-dev-buy-sol`, or `--all`. Budget with
-   `--max-scans-per-hour` (default 60). Graduated coins get a post-migration scan
-   20 minutes after they migrate, no criteria.
+   `--max-scans-per-hour` (default 60) and `--max-scans-per-day`. Every migration queues
+   two scans, one at migration and one 20 minutes later, no criteria. Which queued scan
+   gets a slot is described under "Which coin gets the scan" below.
 4. Every hour, labels anything older than 24 hours: full scans by re-checking price and
    liquidity, probed launches by one batched curve read (graduated / not).
 
@@ -82,6 +83,35 @@ watcher protects them:
   longer re-checked. One scan runs per loop pass, with a probe tick in between.
 - The 5-minute report line ends with `N late probes, M slots skipped`. Both should stay
   near zero; if they grow, the loop is being held up or the RPC is failing.
+
+### Which coin gets the scan
+
+The scan budgets (10 an hour and 150 a day on the service) are far below the flow: about
+670 migrations a day, each queueing two scans, plus the curve checks. Until 9 Dec 2026
+the queue was served oldest first and an hour's slots opened together. The `at-migration`
+scan then ran a median of 55 minutes after the pool was created, two scans in three found
+the coin already drained, and the daily cap ended the day's scans hours before midnight
+UTC. Now:
+
+- Slots are spread evenly over the clock. One scan starts per gap, and the gap is the
+  longer of `3600 / max-scans-per-hour` and `86400 / max-scans-per-day`: 576 seconds on the
+  service, so 150 scans a day around the clock instead of 10 an hour until the cap.
+- A slot goes to the newest scan that is due: an at-migration scan first, then whatever
+  else became due most recently.
+- A scan that cannot start near its time is dropped, never run late: an at-migration scan
+  after 15 minutes (`watch.AT_MIGRATION_MAX_LATE_S`), any other after an hour. The 5-minute
+  report counts them as `dropped`; over a thousand a day is the flow exceeding the budget,
+  not a fault.
+- Every scan row carries `scan_late_s`, the seconds from the moment the scan was due to
+  its start, and the log line of a scan ends with the same figure.
+- A scan that fails uses its slot, so a failing source costs one attempt per slot and not
+  the whole queue.
+
+With more migrations than slots, nearly every scan is an at-migration scan. Curve checks
+and post-migration scans run only when no migration is under 15 minutes old. They were
+already starved: on 9 Dec the only curve checks ran in the 21 minutes after a restart.
+More of them needs a larger budget (a paid RPC tier, or a Helius key), not a different
+order.
 
 ## Scan a token
 
