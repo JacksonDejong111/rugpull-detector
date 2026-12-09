@@ -15,6 +15,8 @@ Outcome labels:
 
 import json
 import os
+import re
+import sys
 import time
 
 DEFAULT_DIR = os.environ.get("PUMPSCAN_DATA_DIR", "data")
@@ -51,64 +53,89 @@ def labels_by_horizon(data_dir=None):
     """{mint: {horizon_days: label_row}} so the 1-, 3- and 7-day outcomes of a
     coin can be read side by side."""
     out = {}
-    for row in read_jsonl("labels.jsonl", data_dir):
+    for row in iter_jsonl("labels.jsonl", data_dir):
         out.setdefault(row["mint"], {})[row.get("horizon_days", 1)] = row
     return out
 
 
-def scans_due_for_horizon(horizon_days, data_dir=None):
+def scans_due_for_horizon(horizon_days, data_dir=None, max_late_days=None):
     """Earliest scan per mint that has a 1-day label of graduated/alive/faded
     (so the coin survived the first day), is older than horizon_days, and has
-    no label at that horizon yet."""
+    no label at that horizon yet. With max_late_days, a scan that is still
+    unjudged that long after its horizon is given up on: re-fetching it every
+    pass costs RPC calls and never produced a label."""
     byh = labels_by_horizon(data_dir)
+    want = set()
+    for m, h in byh.items():
+        day1 = h.get(1)
+        if day1 and day1["outcome"] in ("graduated", "alive", "faded") and horizon_days not in h:
+            want.add(m)
     first = {}
-    for row in read_jsonl("scans.jsonl", data_dir):
+    for row in iter_jsonl("scans.jsonl", data_dir):
         m = row["mint"]
+        if m not in want:
+            continue
         if m not in first or row["scanned_at"] < first[m]["scanned_at"]:
             first[m] = row
-    cutoff = time.time() - horizon_days * 86400
-    out = []
-    for m, scan in first.items():
-        h = byh.get(m) or {}
-        day1 = h.get(1)
-        if not day1 or day1["outcome"] not in ("graduated", "alive", "faded"):
-            continue
-        if horizon_days in h or scan["scanned_at"] > cutoff:
-            continue
-        out.append(scan)
-    return out
+    now = time.time()
+    cutoff = now - horizon_days * 86400
+    oldest = now - (horizon_days + max_late_days) * 86400 if max_late_days else None
+    return [s for s in first.values() if s["scanned_at"] <= cutoff and (oldest is None or s["scanned_at"] >= oldest)]
+
+
+def iter_jsonl(name, data_dir=None):
+    """Rows of a data file, one at a time. probes.jsonl is over a million rows:
+    held as a list of dicts it is several GB, which is what the OOM killer was
+    ending the watcher for. A line cut short by a kill mid-write is skipped."""
+    p = _path(name, data_dir)
+    if not os.path.exists(p):
+        return
+    with open(p, errors="replace") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            try:
+                yield json.loads(line)
+            except ValueError:
+                continue
 
 
 def read_jsonl(name, data_dir=None):
-    p = _path(name, data_dir)
-    if not os.path.exists(p):
-        return []
-    with open(p) as fh:
-        return [json.loads(line) for line in fh if line.strip()]
+    """The whole file as a list. Fine for the small files and for tests; use
+    iter_jsonl for probes.jsonl, probe_labels.jsonl and scans.jsonl."""
+    return list(iter_jsonl(name, data_dir))
 
 
 def latest_labels(data_dir=None):
     """The 1-day label per mint (the training target). Longer horizons live
     alongside it; see labels_by_horizon()."""
     out = {}
-    for row in read_jsonl("labels.jsonl", data_dir):
+    for row in iter_jsonl("labels.jsonl", data_dir):
         if row.get("horizon_days", 1) == 1:
             out[row["mint"]] = row
     return out
 
 
-def unlabeled_scans(min_age_hours=24, data_dir=None):
-    """Earliest scan per mint that has no label yet and is old enough to judge."""
+def unlabeled_scans(min_age_hours=24, data_dir=None, max_age_hours=None, stats=None):
+    """Earliest scan per mint that has no label yet and is old enough to judge.
+    With max_age_hours, scans older than that are left out (and counted in
+    stats["too_old"]): a scan judge_outcome could not decide in a week will not
+    be decided by asking again every hour."""
     labels = latest_labels(data_dir)
     first = {}
-    for row in read_jsonl("scans.jsonl", data_dir):
+    for row in iter_jsonl("scans.jsonl", data_dir):
         m = row["mint"]
         if m in labels:
             continue
         if m not in first or row["scanned_at"] < first[m]["scanned_at"]:
             first[m] = row
-    cutoff = time.time() - min_age_hours * 3600
-    return [r for r in first.values() if r["scanned_at"] <= cutoff]
+    now = time.time()
+    cutoff = now - min_age_hours * 3600
+    oldest = now - max_age_hours * 3600 if max_age_hours else None
+    out = [r for r in first.values() if r["scanned_at"] <= cutoff and (oldest is None or r["scanned_at"] >= oldest)]
+    if stats is not None:
+        stats["too_old"] = sum(1 for r in first.values() if oldest is not None and r["scanned_at"] < oldest)
+    return out
 
 
 def judge_outcome(scan_row, now_features):
@@ -154,10 +181,34 @@ def log_probe(row, data_dir=None):
         fh.write(json.dumps(row, default=str) + "\n")
 
 
+def probe_late_s(row):
+    """Seconds between a probe's slot (created_at + t_minutes) and the moment
+    the curve was actually read. Rows written since the timing fix carry it as
+    late_s and have a created_at taken when the launch arrived on the feed. For
+    older rows it is derived, and is only as good as their created_at, which
+    was the time the main loop got to the message (see docs/HANDOFF.md)."""
+    v = row.get("late_s")
+    if v is not None:
+        return v
+    c, p, t = row.get("created_at"), row.get("probed_at"), row.get("t_minutes")
+    if not c or not p or t is None:
+        return None
+    return p - c - t * 60.0
+
+
 def probe_labels(data_dir=None):
     out = {}
-    for row in read_jsonl("probe_labels.jsonl", data_dir):
+    for row in iter_jsonl("probe_labels.jsonl", data_dir):
         out[row["mint"]] = row
+    return out
+
+
+def probe_outcomes(data_dir=None):
+    """{mint: outcome} only. A tenth of the memory of probe_labels() for the
+    callers that never look at final_sol."""
+    out = {}
+    for row in iter_jsonl("probe_labels.jsonl", data_dir):
+        out[row["mint"]] = sys.intern(str(row.get("outcome")))
     return out
 
 
@@ -168,15 +219,43 @@ def add_probe_label(mint, outcome, data_dir=None, final_sol=None, final_progress
         fh.write(json.dumps(row) + "\n")
 
 
+_MINT_RE = re.compile(r'"mint":\s*"([^"\\]+)"')
+
+
 def unlabeled_probe_mints(min_age_hours=24, data_dir=None):
-    """Mints with probes older than min_age_hours and no probe label yet."""
-    labels = probe_labels(data_dir)
+    """Mints with probes older than min_age_hours and no probe label yet.
+    Streams both files: only the labeled mints (a set) and the unlabeled ones
+    (a day or two of launches) are ever in memory, and a row whose mint is
+    already labeled is recognised from the raw line without parsing it."""
+    labeled = set()
+    p = _path("probe_labels.jsonl", data_dir)
+    if os.path.exists(p):
+        with open(p, errors="replace") as fh:
+            for line in fh:
+                m = _MINT_RE.search(line)
+                if m:
+                    labeled.add(m.group(1))
+                    continue
+                try:
+                    labeled.add(json.loads(line)["mint"])
+                except (ValueError, KeyError, TypeError):
+                    continue
     cutoff = time.time() - min_age_hours * 3600
     created = {}
-    for row in read_jsonl("probes.jsonl", data_dir):
-        m = row["mint"]
-        if m in labels:
-            continue
-        c = row.get("created_at") or 0
-        created[m] = min(c, created.get(m, c))
+    p = _path("probes.jsonl", data_dir)
+    if os.path.exists(p):
+        with open(p, errors="replace") as fh:
+            for line in fh:
+                m = _MINT_RE.search(line)
+                if m and m.group(1) in labeled:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                mint = row.get("mint")
+                if not mint or mint in labeled:
+                    continue
+                c = row.get("created_at") or 0
+                created[mint] = min(c, created.get(mint, c))
     return [m for m, c in created.items() if c and c <= cutoff]

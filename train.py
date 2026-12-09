@@ -58,7 +58,7 @@ def build(stage, data_dir):
     import numpy as np
     labels = dataset.latest_labels(data_dir)
     first = {}
-    for scan in dataset.read_jsonl("scans.jsonl", data_dir):
+    for scan in dataset.iter_jsonl("scans.jsonl", data_dir):
         m = scan["mint"]
         if m not in labels:
             continue
@@ -96,11 +96,15 @@ def build_probes(data_dir):
     labeled launch that had not graduated yet at probe time. Label = graduated
     within a day. This is the base-rate-faithful dataset (every launch, not
     just the ones that earned a full scan)."""
+    import array
     import math
     import numpy as np
-    labels = dataset.probe_labels(data_dir)
-    rows, ys, groups = [], [], []
-    for pr in dataset.read_jsonl("probes.jsonl", data_dir):
+    # Streamed into flat buffers: the file is over a million rows and this runs
+    # inside the watcher's process on a small box.
+    labels = dataset.probe_outcomes(data_dir)
+    rows, ys, groups, ids = array.array("d"), array.array("d"), array.array("q"), {}
+    nan = float("nan")
+    for pr in dataset.iter_jsonl("probes.jsonl", data_dir):
         lab = labels.get(pr["mint"])
         if not lab or not pr.get("exists") or pr.get("complete"):
             continue
@@ -108,11 +112,12 @@ def build_probes(data_dir):
         if sol is None:  # non-SOL quote, no comparable number
             continue
         dev = pr.get("dev_buy_sol")
-        rows.append([float(pr["t_minutes"]), float(sol), float(pr.get("progress_pct") or 0.0),
-                     float(dev) if dev is not None else np.nan, math.log1p(float(sol))])
-        ys.append(1.0 if lab["outcome"] == "graduated" else 0.0)
-        groups.append(pr["mint"])
-    return np.array(rows, dtype=float), np.array(ys, dtype=float), groups
+        rows.extend((float(pr["t_minutes"]), float(sol), float(pr.get("progress_pct") or 0.0),
+                     float(dev) if dev is not None else nan, math.log1p(float(sol))))
+        ys.append(1.0 if lab == "graduated" else 0.0)
+        groups.append(ids.setdefault(pr["mint"], len(ids)))     # one group per launch, as an integer
+    X = np.frombuffer(rows, dtype=float).reshape(-1, len(PROBE_FEATURES)).copy() if len(rows) else np.zeros((0, len(PROBE_FEATURES)))
+    return X, np.array(ys, dtype=float), np.array(groups, dtype=np.int64)
 
 
 def fit(stage, data_dir, min_rows):
@@ -149,8 +154,8 @@ def _fit_logit(X, y, feature_names, stage, data_dir, min_rows, groups):
     clf = LogisticRegression(C=0.5, class_weight="balanced", max_iter=2000)
     folds = min(5, pos, n - pos)
     if folds >= 2:
-        if groups:
-            cv = GroupKFold(n_splits=min(folds, len(set(groups))))
+        if groups is not None and len(groups):
+            cv = GroupKFold(n_splits=min(folds, len(np.unique(groups))))
             auc = cross_val_score(clf, Xs, y, cv=cv, groups=groups, scoring="roc_auc")
         else:
             auc = cross_val_score(clf, Xs, y, cv=folds, scoring="roc_auc")
@@ -185,8 +190,9 @@ def _fit_logit(X, y, feature_names, stage, data_dir, min_rows, groups):
         "positives": pos,
     }
     out = os.path.join(data_dir, "model_%s.json" % stage)
-    with open(out, "w") as fh:
+    with open(out + ".tmp", "w") as fh:
         json.dump(model, fh, indent=1)
+    os.replace(out + ".tmp", out)   # the watcher refits in a worker while its main loop may be reading the file
     print("  saved %s" % out)
     return model
 

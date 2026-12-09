@@ -65,21 +65,21 @@ def load_model(data_dir, stage):
 def probe_rows(data_dir, days):
     """(day, mint, features, graduated) for the 10-minute probe of every
     SOL-quoted launch that was not yet complete and has a label."""
-    labels = dataset.probe_labels(data_dir)
+    labels = dataset.probe_outcomes(data_dir)
     cutoff = datetime.datetime.now(datetime.timezone.utc).timestamp() - days * 86400
     rows = {}
-    for p in dataset.read_jsonl("probes.jsonl", data_dir):
+    for p in dataset.iter_jsonl("probes.jsonl", data_dir):
         if p.get("t_minutes") != 10 or not p.get("exists") or p.get("complete") or p.get("quote") != "SOL":
             continue
         if p.get("sol_in_curve") is None or p["mint"] not in labels or (p.get("created_at") or 0) < cutoff:
             continue
         lab = labels[p["mint"]]
-        if lab["outcome"] not in ("graduated", "not_graduated", "gone"):
+        if lab not in ("graduated", "not_graduated", "gone"):
             continue
         sol = p["sol_in_curve"]
         feats = {"t_minutes": 10, "sol_in_curve": sol, "progress_pct": p.get("progress_pct"),
                  "dev_buy_sol": p.get("dev_buy_sol"), "log_sol": math.log1p(sol)}
-        rows[p["mint"]] = (_day(p["created_at"]), p["mint"], feats, 1 if lab["outcome"] == "graduated" else 0)
+        rows[p["mint"]] = (_day(p["created_at"]), p["mint"], feats, 1 if lab == "graduated" else 0)
     return list(rows.values())
 
 
@@ -140,7 +140,7 @@ def evaluate(data_dir, days=7, top_k=10):
     pg = load_model(data_dir, "postgrad")
     pg_scores, pg_labels = [], []
     seen = set()
-    for s in dataset.read_jsonl("scans.jsonl", data_dir):
+    for s in dataset.iter_jsonl("scans.jsonl", data_dir):
         if s.get("reason") != "at-migration" or s["scanned_at"] < cutoff or s["mint"] in seen or s["mint"] not in labels:
             continue
         seen.add(s["mint"])
@@ -167,7 +167,7 @@ def evaluate(data_dir, days=7, top_k=10):
     keys = ("bundled_pct", "entity_linked_pct", "direct_buy_share", "creator_token_count", "top10_circ_pct", "early_still_held_pct")
     cov = collections.Counter()
     n_scans = 0
-    for s in dataset.read_jsonl("scans.jsonl", data_dir):
+    for s in dataset.iter_jsonl("scans.jsonl", data_dir):
         if s["scanned_at"] < cutoff:
             continue
         n_scans += 1

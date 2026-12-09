@@ -122,7 +122,10 @@ def cmd_watch(args):
     if cfg.get("helius_key") and "mainnet-beta.solana.com" in main_url:
         main_url = "https://mainnet.helius-rpc.com/?api-key=" + cfg["helius_key"]
     public = "mainnet-beta.solana.com" in main_url
-    cfg["rpc"] = chain.Rpc(main_url, min_interval=0.3 if public else 0.12, daily_budget=args.rpc_daily_calls)
+    # Part of the budget is kept for the curve probes (about 2,900 calls a day at a 30 s tick),
+    # and the counter is kept in the data directory so a restart does not hand out a new budget.
+    cfg["rpc"] = chain.Rpc(main_url, min_interval=0.3 if public else 0.12, daily_budget=args.rpc_daily_calls,
+                           reserve=args.rpc_probe_reserve, state_path=os.path.join(cfg["data_dir"], "rpc_state.json"))
     cfg["early_max_txs"] = args.early_max_txs
     cfg["book"] = not args.no_book
     cfg["narrative"] = not getattr(args, "no_narrative", False)
@@ -324,6 +327,7 @@ def main(argv=None):
     w.add_argument("--tap-min-sol", type=float, default=2.0, help="record the first buyers of coins with at least this much SOL at the 2-minute probe")
     w.add_argument("--max-scans-per-day", type=int, default=0, help="hard daily cap on full scans (0 = none); protects a free RPC tier")
     w.add_argument("--rpc-daily-calls", type=int, default=0, help="hard daily cap on RPC calls from probes+scans+labeling (0 = none)")
+    w.add_argument("--rpc-probe-reserve", type=int, default=3500, help="calls of the daily cap that only the curve probes may use, so scans and labeling cannot starve them (at most half the cap)")
     w.add_argument("--early-max-txs", type=int, default=40, help="transactions read per scan for bundle/sniper detection; 10 = cheap, 0 = skip")
     w.set_defaults(fn=cmd_watch)
 

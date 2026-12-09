@@ -36,6 +36,9 @@ import os
 import threading
 import time
 
+from . import dataset
+
+SELF_BOND_MAX_LATE_S = 180   # a "2-minute" probe read later than this says nothing about who bonded the coin
 WINDOW_DAYS = 30
 PRIOR_N = 10.0
 DEFAULT_PRIOR_MEAN = 0.05
@@ -87,7 +90,9 @@ class Outcomes:
         p = os.path.join(self.data_dir, "probes.jsonl")
         off = self.offsets["probes.jsonl"]
         for rec, off in _read_jsonl_from(p, off):
-            if rec and rec.get("t_minutes") == 2.0 and rec.get("complete"):
+            # complete at a 2-minute probe that really was at two minutes: a probe taken hours late
+            # under that name finds crowd graduations complete too, and they are not self-bonds
+            if rec and rec.get("t_minutes") == 2.0 and rec.get("complete") and (dataset.probe_late_s(rec) or 0) <= SELF_BOND_MAX_LATE_S:
                 self.self_bond.add(rec["mint"])
         self.offsets["probes.jsonl"] = off if off else self.offsets["probes.jsonl"]
         p = os.path.join(self.data_dir, "probe_labels.jsonl")

@@ -12,6 +12,7 @@ Probing:
   so watching 30 launches a minute costs well under one RPC call per second.
 """
 
+import contextlib
 import json
 import os
 import sys
@@ -113,6 +114,9 @@ class PumpPortalFeed(threading.Thread):
                         continue
                     if isinstance(data, dict):
                         self.last_message_at = time.time()
+                        # Stamped here, on arrival: the main loop may get to the message much later,
+                        # and a launch's age must be measured from when it happened, not from then.
+                        data["_recv"] = self.last_message_at
                         self.out.put(data)
             except Exception as e:
                 self.connected = False
@@ -149,7 +153,7 @@ class RugCheckPoller(threading.Thread):
                     if not m or m in self.seen:
                         continue
                     self.seen.add(m)
-                    self.out.put({"txType": "create", "mint": m, "symbol": r.get("symbol"),
+                    self.out.put({"txType": "create", "mint": m, "symbol": r.get("symbol"), "_recv": time.time(),
                                   "traderPublicKey": r.get("creator"), "createAt": r.get("createAt"), "source": "rugcheck"})
                 if len(self.seen) > 50000:
                     self.seen = set(list(self.seen)[-20000:])
@@ -163,9 +167,17 @@ class Watcher:
                  scan_all=False, max_scans_per_hour=60, tick=30, autolabel_every=3600,
                  post_migration_minutes=20, poll=False, on_scan=None,
                  notify_max_risk=45, notify_min_prob=0.05, notify_graduations=True, retrain_hours=24, telegram=None,
-                 paper=None):
+                 paper=None, probe_late_s=60.0, label_max_age_days=7):
         self.cfg = cfg
         self.paper = paper  # PaperTrader or None
+        # A probe read more than this many seconds after its slot is recorded with its
+        # lateness and marks open positions, but is not a decision point: no paper entry,
+        # no strategy entry, no narrative alert, no scan. The tick is 30 s, so 60 s is one
+        # missed tick. Slots that were missed entirely are skipped, never back-filled.
+        self.probe_late_s = probe_late_s
+        self.label_max_age_days = label_max_age_days   # stop re-checking scans still undecided after this long
+        self._label_thread = None
+        self._label_results = queue.Queue()            # label events from the worker, applied by the main loop
         self.last_curves = {}
         self.book = None
         self.strategies = []
@@ -268,7 +280,8 @@ class Watcher:
         _log("discovery: RugCheck new_tokens polling")
 
     def ingest(self, msg, now=None):
-        now = now or time.time()
+        # the feed thread's arrival stamp, not the time this loop got round to the message
+        now = now or msg.get("_recv") or time.time()
         kind = msg.get("txType")
         mint = msg.get("mint")
         if not mint:
@@ -450,13 +463,18 @@ class Watcher:
 
     # --- strategy book --------------------------------------------------------------
 
-    def feed_book(self, ev):
+    def feed_book(self, ev, strategies=True):
+        """Mark open positions from the event and, unless strategies is False, let the
+        strategies decide on it. A late probe is a true price for marking but not the
+        2-minute (or 10-minute) decision point a strategy's entry rule is defined on."""
         if not self.book:
             return
         try:
             self.book.on_event(ev)
         except Exception as e:
             _log("book mark error: %s" % str(e)[:100])
+        if not strategies:
+            return
         for st in self.strategies:
             try:
                 st.on_event(ev, self.book)
@@ -491,7 +509,12 @@ class Watcher:
             return sol >= self.min_sol
         return progress >= self.min_sol / 85.0 * 100.0  # non-SOL quote: same point on the curve
 
+    def _probe_priority(self):
+        p = getattr(self.rpc, "priority", None)
+        return p() if p else contextlib.nullcontext()
+
     def tick(self, now=None, curves=None):
+        live = now is None
         now = now or time.time()
         due = self.due_candidates(now)
         want = [st["mint"] for st in due]
@@ -502,12 +525,15 @@ class Watcher:
             return
         if curves is None:
             try:
-                curves = chain.get_bonding_curves(self.rpc, want)
+                with self._probe_priority():      # probes may spend the reserved part of the daily budget
+                    curves = chain.get_bonding_curves(self.rpc, want)
             except Exception as e:
                 _log("probe error: %s" % str(e)[:120])
                 if "429" in str(e):
                     self.stats["rpc_429"] = self.stats.get("rpc_429", 0) + 5
                 return
+            if live:
+                now = time.time()                 # a backlog takes seconds to read: lateness counts from the read
         self.last_curves = curves
         if self.paper and not self.paper.exit_rpc:
             try:
@@ -518,48 +544,62 @@ class Watcher:
             return
         for st in due:
             i = st["next_check"]
+            # A slot that was missed entirely (RPC down, loop blocked) is skipped, not back-filled
+            # minutes or hours later under its own name: take the latest slot that has arrived.
+            while i + 1 < len(self.checks) and now >= st["created_at"] + self.checks[i + 1] * 60:
+                i += 1
+            if i > st["next_check"]:
+                self.stats["probes_skipped"] = self.stats.get("probes_skipped", 0) + i - st["next_check"]
             t_minutes = self.checks[i]
+            late_s = round(max(0.0, now - (st["created_at"] + t_minutes * 60)), 1)
+            on_time = late_s <= self.probe_late_s
+            if not on_time:
+                self.stats["probes_late"] = self.stats.get("probes_late", 0) + 1
             st["next_check"] = i + 1
             curve = curves.get(st["mint"])
             if not curve or not curve.get("exists"):
                 dataset.log_probe({"mint": st["mint"], "created_at": st["created_at"], "t_minutes": t_minutes,
-                                   "probed_at": int(now), "exists": False, "dev_buy_sol": st.get("dev_buy_sol")}, self.data_dir)
+                                   "probed_at": int(now), "late_s": late_s, "exists": False,
+                                   "dev_buy_sol": st.get("dev_buy_sol")}, self.data_dir)
                 st["next_check"] = len(self.checks)  # account gone: stop probing
                 self._tap_stop(st["mint"])
                 self.feed_book({"kind": "probe", "t": now, "mint": st["mint"], "t_minutes": t_minutes, "curve": {"exists": False},
-                                "created_at": st["created_at"], "symbol": st.get("symbol")})
+                                "created_at": st["created_at"], "symbol": st.get("symbol"), "late_s": late_s}, strategies=on_time)
                 continue
             self.stats["probes"] += 1
             if self.narrative and t_minutes == self.checks[0]:
                 # rescore before the book sees the probe: by now the copies that reveal a first exist
                 try:
                     st["narr"] = self.narrative.on_probe(st["mint"], st["created_at"], st.get("symbol") or "", st.get("name"))
-                    if (curve.get("sol_in_curve") or 0) >= 1.0 and not curve.get("complete"):
+                    if on_time and (curve.get("sol_in_curve") or 0) >= 1.0 and not curve.get("complete"):
                         self.narrative.alert(st["mint"], st["narr"], st.get("symbol") or "", st.get("name"), curve.get("sol_in_curve"), st["created_at"])
                 except Exception as e:
                     _log("narrative rescore error: %s" % str(e)[:80])
-            if self.paper:
+            if self.paper and on_time:
                 try:
                     self.paper.note_probe(st["mint"], t_minutes, curve, st["created_at"], st.get("symbol"), now, narr=st.get("narr"))
                 except Exception as e:
                     _log("paper candidate error: %s" % str(e)[:80])
             sol_now = curve.get("sol_in_curve") or 0.0
-            if t_minutes == self.checks[0]:
-                if sol_now >= self.tap_min_sol and not curve.get("complete") and curve.get("quote") == "SOL":
+            if not st.get("tap_decided"):
+                # the first probe actually made decides whether this coin's first buyers are graded
+                st["tap_decided"] = True
+                if t_minutes < 30 and sol_now >= self.tap_min_sol and not curve.get("complete") and curve.get("quote") == "SOL":
                     self._tap_keep(st["mint"])      # its first buyers are worth grading; keep recording
                 else:
                     self._tap_stop(st["mint"])
             elif t_minutes >= 30 or curve.get("complete"):
                 self._tap_stop(st["mint"])
             float30 = None
-            if t_minutes == 30 and sol_now >= 5.0 and not curve.get("complete") and curve.get("real_token_reserves") is not None:
+            if on_time and t_minutes == 30 and sol_now >= 5.0 and not curve.get("complete") and curve.get("real_token_reserves") is not None:
                 float30 = self._float_concentration(st["mint"], curve)
             self.feed_book({"kind": "probe", "t": now, "mint": st["mint"], "t_minutes": t_minutes, "curve": curve,
                             "created_at": st["created_at"], "symbol": st.get("symbol"), "dev_buy_sol": st.get("dev_buy_sol"),
-                            "narr": st.get("narr"), "watched_buys": st.get("watched_buys"), "top10_circ_pct_30m": float30})
+                            "narr": st.get("narr"), "watched_buys": st.get("watched_buys"), "top10_circ_pct_30m": float30,
+                            "late_s": late_s}, strategies=on_time)
             wb = st.get("watched_buys") or []
             row = {
-                "mint": st["mint"], "created_at": st["created_at"], "t_minutes": t_minutes, "probed_at": int(now),
+                "mint": st["mint"], "created_at": st["created_at"], "t_minutes": t_minutes, "probed_at": int(now), "late_s": late_s,
                 "exists": True, "sol_in_curve": curve.get("sol_in_curve"), "progress_pct": curve.get("progress_pct"),
                 "complete": curve.get("complete"), "quote": curve.get("quote"), "mayhem": curve.get("mayhem"),
                 "dev_buy_sol": st.get("dev_buy_sol"), "dev_buy_tokens": st.get("dev_buy_tokens"),
@@ -575,10 +615,14 @@ class Watcher:
                 st["complete"] = True
                 st["migrated_at"] = st["migrated_at"] or now
                 st["next_check"] = len(self.checks)
-                self._queue_post_migration(st, now)
+                if on_time:
+                    self._queue_post_migration(st, now)
+                # else: the migration happened at some unknown earlier time; an "at-migration" scan now would be mislabeled
                 if self.notify_graduations and st["mint"] in self.scanned:
                     self.telegram.send("graduated: %s %s\nhttps://pump.fun/coin/%s" % (st.get("symbol") or "", st["mint"], st["mint"]))
                 continue
+            if not on_time:
+                continue   # recorded and marked above; a late read is not a scan decision point
             sol_txt = ("%.1f SOL in curve" % curve["sol_in_curve"]) if curve.get("sol_in_curve") is not None else ("%s-quoted curve" % curve.get("quote", "?"))
             desc = "check %gm: %s, %.0f%%" % (t_minutes, sol_txt, curve.get("progress_pct") or 0)
             if st["mint"] not in self.scanned and self.passes(st, curve, t_minutes):
@@ -594,8 +638,11 @@ class Watcher:
 
     # --- scanning ---------------------------------------------------------------------
 
-    def run_due_scans(self, now=None, max_late_seconds=3600):
+    def run_due_scans(self, now=None, max_late_seconds=3600, max_scans=None):
+        """Run the scans that are due. max_scans bounds how many one call may run: a scan takes
+        30-60 s and runs in the probe loop, so run() does one per pass and probes in between."""
         now = now or time.time()
+        done = 0
         if self.hour_start is None or now - self.hour_start >= 3600:
             self.hour_start, self.scans_this_hour = now, 0
         # A scan is a snapshot at a decision time; one that is an hour late is
@@ -612,12 +659,23 @@ class Watcher:
         day = time.strftime("%Y-%m-%d", time.gmtime(now))
         if day != self.scan_day:
             self.scan_day, self.scans_today = day, 0
+        budget_left = getattr(self.rpc, "budget_left", None)
+        if ready and budget_left is not None and not budget_left():
+            # A scan without its RPC reads has no holder, bundle or early-buyer features. Those
+            # blanks looked like data (they were median-imputed downstream), so do not scan at all.
+            if now - getattr(self, "_last_scan_budget_log", 0) >= 3600:
+                self._last_scan_budget_log = now
+                _log("scans paused: the RPC budget left today is kept for probes; %d queued" % len(self.scan_queue))
+            return
         for q in sorted(ready, key=lambda q: (0 if q[2] in ("at-migration", "post-migration") else 1, q[0])):
             if self.scans_this_hour >= self.max_scans_per_hour:
                 _log("scan budget for this hour used (%d); %d queued" % (self.max_scans_per_hour, len(self.scan_queue)))
                 return
             if self.max_scans_per_day and self.scans_today >= self.max_scans_per_day:
                 return
+            if max_scans is not None and done >= max_scans:
+                return
+            done += 1
             self.scan_queue.remove(q)
             _, mint, reason = q
             try:
@@ -674,23 +732,70 @@ class Watcher:
 
     # --- labeling ----------------------------------------------------------------------
 
-    def maybe_autolabel(self, now=None):
+    def maybe_autolabel(self, now=None, background=False):
+        """Hourly labeling pass, then the retrain and the daily summary when due.
+
+        A pass is hundreds of network reads and took 40-50 minutes. Run inline it
+        stopped the main loop for that long: no probes, and every launch that
+        arrived meanwhile was stamped with the time the loop came back. With
+        background=True (what run() uses) the reads happen in a worker thread; the
+        label events it produces are queued and applied here, so the book and the
+        strategies are still only ever touched by the main loop."""
         now = now or time.time()
+        self._drain_labels()
+        if self._label_thread is not None:
+            if self._label_thread.is_alive():
+                return
+            self._label_thread = None
+            self._drain_labels()
+            self._after_labels(time.time())
+            return
         if self.last_autolabel is None:
             self.last_autolabel = now
             return
         if now - self.last_autolabel < self.autolabel_every:
             return
-        self.last_autolabel = now
+        if background:
+            self._label_thread = threading.Thread(target=self._label_pass, args=(self._label_results.put, None), daemon=True)
+            self._label_thread.start()
+            return
+        self._label_pass(self.feed_book, now)
+        self._after_labels(now)
+
+    def _label_pass(self, on_label, now=None):
+        # Probe labels first: one call per 100 launches, and they close the book's positions and
+        # feed the wallet grader. The scan re-checks are the expensive part and take what is left.
+        n = 0
+        for step in (lambda: autolabel_probes(self.rpc, self.data_dir, 24, on_label=on_label),
+                     lambda: autolabel_scans(self.cfg, 24, on_label=on_label, max_age_days=self.label_max_age_days, log=_log)):
+            try:
+                n += step()
+            except Exception as e:
+                _log("autolabel error: %s" % str(e)[:120])
+        self.stats["labels"] += n
+        _log("autolabel: %d new labels" % n)
         try:
-            n = autolabel_scans(self.cfg, 24, on_label=self.feed_book) + autolabel_probes(self.rpc, self.data_dir, 24, on_label=self.feed_book)
-            self.stats["labels"] += n
-            _log("autolabel: %d new labels" % n)
-            if self.book:
-                self.book.expire(now)
+            self.maybe_retrain(now or time.time())     # slow as well; reads files and writes model files only
         except Exception as e:
-            _log("autolabel error: %s" % str(e)[:120])
-        self.maybe_retrain(now)
+            _log("retrain error: %s" % str(e)[:120])
+
+    def _drain_labels(self):
+        while True:
+            try:
+                ev = self._label_results.get_nowait()
+            except queue.Empty:
+                return
+            self.feed_book(ev)
+
+    def _after_labels(self, now):
+        # The hour between passes runs from the end of one. It used to run from the start,
+        # so passes longer than the gap ran back to back, each spending the same RPC calls.
+        self.last_autolabel = now
+        if self.book:
+            try:
+                self.book.expire(now)
+            except Exception as e:
+                _log("book expire error: %s" % str(e)[:100])
         self.maybe_daily_summary(now)
 
     def health_check(self, now=None):
@@ -822,15 +927,17 @@ class Watcher:
                     self.paper.entry_pass()
                 except Exception as e:
                     _log("paper entry error: %s" % str(e)[:120])
-            self.run_due_scans()
-            self.maybe_autolabel()
+            self.run_due_scans(max_scans=1)
+            self.maybe_autolabel(background=True)
             self.health_check()
             if time.time() - last_report >= 300:
                 last_report = time.time()
-                _log("5-min report: %d launches seen, %d probes, %d scans, %d migrations, %d candidates live, %d scans queued, %d dropped, rpc calls today %d%s" % (
+                _log("5-min report: %d launches seen, %d probes, %d scans, %d migrations, %d candidates live, %d scans queued, %d dropped, rpc calls today %d%s, %d late probes, %d slots skipped%s" % (
                     self.stats["discovered"], self.stats["probes"], self.stats["scans"], self.stats["migrations"],
                     len(self.candidates), len(self.scan_queue), self.stats.get("dropped", 0), self.rpc.calls_today,
-                    ("/%d" % self.rpc.daily_budget) if self.rpc.daily_budget else ""))
+                    ("/%d" % self.rpc.daily_budget) if self.rpc.daily_budget else "",
+                    self.stats.get("probes_late", 0), self.stats.get("probes_skipped", 0),
+                    ", labeling pass running" if self._label_thread is not None else ""))
                 if self.paper:
                     _log(self.paper.summary())
                 if self.book:
@@ -854,17 +961,38 @@ def _num(v):
         return None
 
 
-def autolabel_scans(cfg, min_age_hours=24, on_label=None):
+_too_old_logged = [None]
+
+
+def autolabel_scans(cfg, min_age_hours=24, on_label=None, max_age_days=None, log=None):
     """Re-check every full scan older than min_age_hours and write a 1-day
     outcome label; then, for coins that survived day one, write 3- and 7-day
     labels when those horizons arrive. Survivors are rare, so the extra reads
-    are a few dozen a day."""
+    are a few dozen a day.
+
+    max_age_days: a scan judge_outcome still cannot decide that long after it
+    was due is no longer re-fetched. Without the cutoff about 590 such scans
+    (most over a month old) were re-read on every pass, some 3,900 RPC calls an
+    hour, which is what emptied the daily budget. No label is written for
+    them; they stay unlabeled, as they were. The pass also stops as soon as the
+    part of the budget open to it is used."""
     from . import features
-    pending = dataset.unlabeled_scans(min_age_hours, cfg["data_dir"])
+    stats = {}
+    pending = dataset.unlabeled_scans(min_age_hours, cfg["data_dir"],
+                                      max_age_hours=max_age_days * 24 if max_age_days else None, stats=stats)
+    if log and stats.get("too_old") and stats["too_old"] != _too_old_logged[0]:
+        _too_old_logged[0] = stats["too_old"]
+        log("autolabel: %d scans still undecided after %d days are no longer re-checked" % (stats["too_old"], max_age_days))
+    rpc = cfg.get("rpc")
+    budget_left = getattr(rpc, "budget_left", None)
     quick = dict(cfg, social=False, fast=True)
     n = 0
     written = []
-    for scan in pending:
+    for k, scan in enumerate(pending):
+        if budget_left is not None and not budget_left():
+            if log:
+                log("autolabel: RPC budget for labeling is used today; %d scans wait for the next pass" % (len(pending) - k))
+            break
         raw, _ = sources.collect(scan["mint"], quick)
         now = features.build(scan["mint"], raw)
         outcome = dataset.judge_outcome(scan, now)
@@ -875,7 +1003,9 @@ def autolabel_scans(cfg, min_age_hours=24, on_label=None):
                             "price_now": now.get("price_usd"), "liquidity_now": now.get("liquidity_usd")})
             n += 1
     for horizon in (3, 7):
-        for scan in dataset.scans_due_for_horizon(horizon, cfg["data_dir"])[:60]:
+        for scan in dataset.scans_due_for_horizon(horizon, cfg["data_dir"], max_late_days=max_age_days)[:60]:
+            if budget_left is not None and not budget_left():
+                break
             raw, _ = sources.collect(scan["mint"], quick)
             now = features.build(scan["mint"], raw)
             outcome = dataset.judge_outcome(scan, now)

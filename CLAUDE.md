@@ -26,7 +26,7 @@ or the paper trader.
 - `evaluation/evaluate_rugpull.py`: the held-out evaluation (time split, precision / recall / false-alarm rate, charts, `metrics.json`); `run()` is also called by the weekly retrain.
 - `train.py`, `evaluate.py`, `backtest.py`, `replay.py`, `exitstudy.py`: models, drift checks, replays, the minute-candle exit study.
 - `analysis/`: the one-off studies behind the "what didn't work" conclusions; re-runnable on `data/`.
-- `deploy/`: `setup.sh`, `pumpscan.service`, `env.example`. `tests/`: 39 tests.
+- `deploy/`: `setup.sh`, `pumpscan.service`, `env.example`. `tests/`: 54 tests (4 need scikit-learn and are skipped without it).
 - `docs/USAGE.md`: operator manual. `docs/research/`: findings with the numbers. `data/README.md`: file schemas.
 
 ## Commands
@@ -50,7 +50,7 @@ python analysis/entry2m.py data                          # and the other analysi
 - Secrets are in `/opt/pumpscan/.env`, loaded by systemd: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `SOLANA_RPC_URL` (Alchemy), `HELIUS_API_KEY` (unset), `PUMPSCAN_DATA_DIR`.
 - The service arguments are in `deploy/pumpscan.service` (`watch --paper --paper-mode narrative --paper-min-sol 3 --paper-stop 0.3 --paper-max-hold 60 ...`). To change them, edit that file and deploy.
 
-Deploy, from the repo root after the tests pass:
+Deploy, from the repo root after the tests pass (from the Windows checkout, copy from an LF staging copy instead: the working tree is CRLF, see the operations notes in docs/HANDOFF.md):
 
 ```
 scp -r scanner evaluation tests deploy pumpscan.py train.py evaluate.py backtest.py replay.py exitstudy.py pumpscan:/opt/pumpscan/

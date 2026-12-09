@@ -52,7 +52,7 @@ def load_trades(data_dir, at, min_sol, min_prob, exit_discount, fee, slippage, s
         from train import predict
     seen = set()
     trades = []
-    for pr in dataset.read_jsonl("probes.jsonl", data_dir):
+    for pr in dataset.iter_jsonl("probes.jsonl", data_dir):
         m = pr["mint"]
         if pr.get("t_minutes") != at or m in seen or not pr.get("exists") or pr.get("complete"):
             continue
@@ -95,7 +95,7 @@ def load_post_migration_trades(data_dir, fee, slippage, hold_outcomes=("alive",)
     labels = dataset.latest_labels(data_dir)
     trades = []
     seen = set()
-    for scan in dataset.read_jsonl("scans.jsonl", data_dir):
+    for scan in dataset.iter_jsonl("scans.jsonl", data_dir):
         if scan.get("reason") != "post-migration":
             continue
         m = scan["mint"]

@@ -30,7 +30,7 @@ def load_events(data_dir, since_ts=None):
     launches = {}   # mint -> (created_at, symbol, name) for narrative reconstruction
     narr_logged = {}
     probe_rows = []
-    for p in dataset.read_jsonl("probes.jsonl", data_dir):
+    for p in dataset.iter_jsonl("probes.jsonl", data_dir):
         c = p.get("created_at")
         if since_ts and (not c or c < since_ts):
             continue

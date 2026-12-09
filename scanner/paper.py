@@ -310,6 +310,9 @@ class PaperTrader:
                 "stop_price": entry_price * (1 - self.stop_loss), "fees_sol": PRIORITY_FEE_SOL, "high_price": entry_price,
                 "entry_reason": cand.get("entry_reason", "curve"), "narr_terms": cand.get("narr_terms"),
                 "narr_sources": cand.get("narr_sources"), "narr_term": cand.get("narr_term"), "narr_position": cand.get("narr_position"),
+                # recorded so every entry can be audited against the rule it claims: seconds from launch to entry
+                "created_at": cand.get("created_at"),
+                "entry_age_s": round(now - cand["created_at"], 1) if cand.get("created_at") else None,
             }
             self.open[mint] = pos
             self.deployed_today += self.stake

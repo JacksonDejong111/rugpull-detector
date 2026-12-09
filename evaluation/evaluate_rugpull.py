@@ -45,11 +45,11 @@ def _utc(ts):
 
 def load(data_dir, min_liquidity, min_mcap, max_migrated_min):
     labels = {}
-    for l in dataset.read_jsonl("labels.jsonl", data_dir):
+    for l in dataset.iter_jsonl("labels.jsonl", data_dir):
         if (l.get("horizon_days") or 1) == 1:
             labels[l["mint"]] = l
     first = {}
-    for s in dataset.read_jsonl("scans.jsonl", data_dir):
+    for s in dataset.iter_jsonl("scans.jsonl", data_dir):
         m, f = s["mint"], s["features"]
         if m not in labels or not f.get("bonding_complete"):
             continue

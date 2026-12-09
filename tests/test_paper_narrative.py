@@ -26,6 +26,8 @@ def test_narrative_mode_enters_at_two_minutes_on_a_story(tmp_path):
     pos = p.note_probe("C", 2, curve(4.0), now - 120, "CCC", now, narr=story)
     assert pos and "C" in p.open and pos["entry_reason"] == "narrative" and pos["narr_terms"] == ["nvidia"]
     assert abs(pos["entry_sol_in_curve"] - 4.0) < 1e-9 and pos["stop_price"] < pos["entry_price"]
+    # how long after launch the entry was taken is on the record, so the test can be audited
+    assert pos["entry_age_s"] == 120.0 and pos["created_at"] == now - 120
     # the same coin is not entered twice
     assert p.note_probe("C", 2, curve(5.0), now - 120, "CCC", now + 1, narr=story) is None
 
@@ -50,7 +52,9 @@ def test_narrative_test_status(tmp_path):
     p.closed = [{"mint": "x%d" % i, "ret": (60.0 if i == 0 else (0.9 if i < 8 else -0.3)), "exit": "graduated" if i < 8 else "stop",
                  "entry_reason": "narrative", "closed_at": now} for i in range(100)]
     assert "FAILED" in p.narrative_test() or "PASSED" in p.narrative_test()
-    p.closed = [{"mint": "y%d" % i, "ret": (3.0 if i < 10 else -0.3), "exit": "graduated" if i < 10 else "stop",
+    # 3.5, not 3.0: with 3.0 the EV without the best trade is exactly zero, and which side of
+    # zero the float sum lands on depends on the Python version (3.11 fails it, 3.12+ passes it)
+    p.closed = [{"mint": "y%d" % i, "ret": (3.5 if i < 10 else -0.3), "exit": "graduated" if i < 10 else "stop",
                  "entry_reason": "narrative", "closed_at": now} for i in range(100)]
     assert "PASSED" in p.narrative_test()
     p.closed = [{"mint": "z%d" % i, "ret": (60.0 if i == 0 else -0.3), "exit": "graduated" if i == 0 else "stop",

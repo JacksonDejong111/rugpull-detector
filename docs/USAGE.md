@@ -55,10 +55,33 @@ systemctl start pumpscan
 tail -f /opt/pumpscan/watch.log
 ```
 
-`deploy/pumpscan.service` runs `watch --max-scans-per-hour 20`, restarts on crashes and
-starts on boot. Data lives in `/opt/pumpscan/data/` as append-only JSONL, so restarts
-lose nothing and you can `scp` the folder home to train or inspect it. Useful:
+`deploy/pumpscan.service` runs `watch` with the budgets in its `ExecStart` line, restarts
+on crashes and starts on boot. Data lives in `/opt/pumpscan/data/` as append-only JSONL, so
+restarts lose nothing and you can `scp` the folder home to train or inspect it. Useful:
 `systemctl status pumpscan`, `systemctl restart pumpscan`, `journalctl -u pumpscan`.
+
+### Probe timing and the RPC budget
+
+The 2/10/30-minute probes are the dataset and the paper trader's decision points, so the
+watcher protects them:
+
+- A launch's `created_at` is the moment its message arrived on the feed, not the moment
+  the main loop got to it.
+- Every probe row carries `late_s`, the seconds between its slot (`created_at` +
+  `t_minutes`) and the read. A probe more than 60 s late is still recorded and still marks
+  open positions, but it is not a decision point: no paper entry, no strategy entry, no
+  narrative alert, no scan. A slot that was missed entirely is skipped, never back-filled.
+  When a study keys on `t_minutes`, filter on `late_s` (`dataset.probe_late_s(row)` derives
+  it for rows written before 9 Dec 2026, where it is only as good as their `created_at`).
+- `--rpc-daily-calls N` caps RPC calls per UTC day; `--rpc-probe-reserve R` (default 3500,
+  at most half the cap) keeps the last R of them for probes. Scans and labeling stop at
+  N - R; scans are paused rather than run without their chain reads. The count is kept in
+  `data/rpc_state.json` so a restart does not start a new budget.
+- The hourly labeling pass and the model refit run in a worker thread; the next pass starts
+  an hour after the last one ended. Scans still undecided a week after they were due are no
+  longer re-checked. One scan runs per loop pass, with a probe tick in between.
+- The 5-minute report line ends with `N late probes, M slots skipped`. Both should stay
+  near zero; if they grow, the loop is being held up or the RPC is failing.
 
 ## Scan a token
 
@@ -244,8 +267,9 @@ The retired strategies are gone from `default_strategies()`; the book measures t
   `known_crews` is a provisional scoring rule until the weekly evaluation measures it.
 
 `evaluation/evaluate_rugpull.py` is the held-out rug-detection evaluation (time split,
-precision / recall / false-alarm rate, charts). The weekly retrain runs it on the last 7
-days and sends one line to Telegram, so the operating threshold is checked against the
+precision / recall / false-alarm rate, charts). The retrain (every `--retrain-hours`, 24 by
+default, which is what the service uses) runs it on the last 7 days and sends one line to
+Telegram, so the operating threshold is checked against the
 current market rather than the one it was fitted on.
 
 ## Extending

@@ -2,20 +2,22 @@
 
 This is what the sessions that built the project knew and the code does not say. The
 numbers come from `docs/research/`, `evaluation/metrics.json` and the paper book; when
-this file and a fresher `paper-report`, `book` or weekly retrain line disagree, the
+this file and a fresher `paper-report`, `book` or retrain line disagree, the
 fresher output wins and this file should be updated.
 
 ## In one paragraph
 
-A watcher on a small Hetzner droplet has recorded every pump.fun launch since 22 October
+A watcher on a small Hetzner droplet has recorded pump.fun launches since 22 October
 2026 (bonding curve at 2, 10 and 30 minutes, full scans of the ones that draw money,
 outcomes a day and a week later), and now also records who bought early, grades those
 wallets by what their coins did, scores names against live stories, and runs a paper
-trader. Detecting what will die works (held-out ROC-AUC 0.81; at the training threshold
-precision 86%, recall 80%, false-alarm rate 31%). Finding what will live does not: every
-curve-entry rule is negative net of fees, and the one lead that survived scrutiny
-(`narrative_first`) is in a pre-registered 100-entry paper test that will decide itself
-around New Year. The repository is the portfolio write-up of the detection half.
+trader. The record has large gaps and most of its probe rows are mistimed (see "The 8 Dec
+audit"). Detecting what will die works (held-out ROC-AUC 0.81; at the training threshold
+precision 86%, recall 80%, false-alarm rate 31%, on 30 Oct to 16 Nov). Finding what will
+live does not: no curve-entry rule has shown a profit net of fees, and the one lead
+(`narrative_first`) is in a pre-registered 100-entry paper test that takes about one valid
+entry a day, so its verdict is months away, not New Year. The repository is the portfolio
+write-up of the detection half.
 
 ## Timeline
 
@@ -26,6 +28,26 @@ around New Year. The repository is the portfolio write-up of the detection half.
 - 24 Nov: the "$500k+" study (`docs/research/manufactured-market-caps.md`): 97% of such coins are self-bonded pool pumps. Added the `pool_pump` rule, the wallet grader and watch, calendar terms, the 30-minute float read, seeds from the chain, the bot guard.
 - 2 Dec: this repository: secrets scan of every file and the git history, `.gitignore`, held-out evaluation with charts, the README.
 - 5 Dec: book audit. Two "positive" strategies were artifacts; shorts uncapped, manufactured prices flagged, retired strategies removed, the narrative paper test pre-registered and deployed.
+
+- 8 Dec: audit of the live service after repeated crashes. Memory, probe-timing and RPC-budget faults fixed in the repository (tests 39 to 54). Deployed 9 Dec 02:43 UTC.
+
+## The 8 Dec audit
+
+What was wrong on the droplet, all measured there:
+
+- Out of memory. The hourly labeling pass and the retrain loaded `probes.jsonl` whole (1.35M rows, about 2.8 GB as Python objects on a 3.8 GB box with no swap). 21 OOM kills since 27 Nov: one a day at the retrain until 7 Dec, then every 3-4 hours. The retrain never finished, so the last model refit is 26 Nov and the `held-out rug detection, last 7 days` line had never been sent.
+- RPC budget. Every labeling pass re-read 588 scans that `judge_outcome` cannot decide (564 of them over a week old), about 3,900 calls a pass, and passes ran back to back because the hour was counted from the start of a pass. The 14,000 calls were gone 2-4 hours into the UTC day. Probes then failed until midnight UTC, when the whole day's backlog was read and logged as 2-, 10- and 30-minute probes within minutes. Scans made with the budget gone lost their chain reads: `bundled_pct` is missing on 66% of evaluation-eligible scans after 16 Nov (9% on 30-31 Oct) and was median-imputed. An OOM restart reset the in-memory call counter, so on 8 Dec the cap was not enforced at all.
+- Creation times. `created_at` was the time the main loop got to a launch, and the loop was held 35-60 minutes by each labeling pass, so up to 1,035 launches share one creation second.
+- What that did to the data: of 470,225 two-minute probe rows, 6% are clean (read on time, creation second shared by fewer than 5 launches) and 58% were read more than 3 minutes late. Clean share by period: 22-28 Oct 5%, 29 Oct-16 Nov 1%, 17 Nov-7 Dec 10%, 8-9 Dec 61%. Over 7-9 Dec the probe loop was ticking 28% of the time.
+- What that does to the claims: every study keyed on `t_minutes` used those rows (the entry and stop studies, the `narrative_first` bond count, self-bond detection in the wallet grader). See the notes under "What failed" and "Running and being tested".
+
+What the fix does (`scanner/dataset.py`, `chain.py`, `watch.py`, `train.py`, `tests/test_timing_budget.py`):
+
+- The big files are streamed (`dataset.iter_jsonl`). Measured on the droplet's data from a scratch copy: the labeling read peaks at 72 MB, the probe training table at 206 MB against 2,840 MB with identical contents, and the evaluation output is byte-identical.
+- `created_at` is the feed arrival time. Every probe row has `late_s`; a probe over 60 s late is recorded and marks open positions but is not a decision point (no paper entry, no strategy entry, no alert, no scan), and a missed slot is skipped, never back-filled. `dataset.probe_late_s(row)` derives lateness for older rows, where it is only as good as their `created_at`.
+- 3,500 of the daily RPC calls are kept for probes (`--rpc-probe-reserve`); scans pause instead of running without chain reads; the counter is kept in `data/rpc_state.json` across restarts.
+- Labeling and the retrain run in a worker thread (label events are applied by the main loop); the next pass starts an hour after the last one ended; scans still undecided a week after they were due are not re-checked (24 a pass instead of 588); one scan per loop pass.
+- Paper positions record `created_at` and `entry_age_s`. No `PaperTrader` or `NarrativeFirst` parameter, entry rule or exit mark was changed: a probe taken hours late was never the 2-minute probe the registered rule names.
 
 ## Settled (do not re-derive)
 
@@ -40,6 +62,8 @@ around New Year. The repository is the portfolio write-up of the detection half.
 
 ## What failed (do not retry without new evidence)
 
+The curve-entry and stop studies below were run on probe rows that the 8 Dec audit shows were mostly mistimed. None of them found a profit and nothing here is a reason to retry them, but quote them as "not shown to work" until `analysis/entry2m.py`, `analysis/entry_size.py` and `analysis/stop_bounds*.py` have been re-run on rows with `dataset.probe_late_s(row) <= 60`.
+
 - Curve-entry rules, every variant: live paper trading was -0.090 SOL per SOL staked over 93 trades; four replayed weeks were -0.07 to -0.31 in every SOL-at-entry bucket at both the 2- and 10-minute entries (`analysis/entry_size.py`, `analysis/entry2m.py`).
 - Stop placement: the stop level does not matter because fills happen after the dump; at the next observed price the loss is the same at every level (`analysis/stop_bounds.py`, `analysis/stop_bounds2.py`). Take-profit ladders were negative on the recorded 5-second marks.
 - `short_avoid` (+0.58) was an artifact of capping a short's loss at the stake; uncapped, the same trades are -0.51. `ladder_avoid` (+0.44) was one manufactured pool pump marked at +6,377%. Both strategies are gone.
@@ -50,15 +74,17 @@ around New Year. The repository is the portfolio write-up of the detection half.
 
 ## Running and being tested
 
-- `narrative_first` in the book: 65 entries, 7 bonds where the same entries without the story filter would be expected to bond 2.5 times (p = 0.015), EV +0.22 per SOL but +0.001 without the best two trades.
+- `narrative_first` in the book (8 Dec): 73 entries, 7 bonds, EV +0.15 per SOL, +0.04 without the best trade. Only 22 of the 73 were taken at a real 2-minute probe: 3 bonds, EV +0.09, -0.18 without the best trade, and all 3 bonds had 10+ SOL in the curve at entry (the 12 entries with 3-10 SOL had none). The earlier "7 bonds where 2.5 were expected, p = 0.015" counted 4 bonds entered hours late or at an unknown creation time; do not quote it.
+- The paper test on 8 Dec: 8 entries, 0 bonds, EV -0.28. Five of the 8 were entered 61 to 725 minutes after creation in midnight flushes (all timed out flat); the 3 real ones (2.2-2.5 minutes after creation) are 0 bonds, EV -0.52. Six of the 8 matched on one Hacker News word. Open decision for the owner: keep the 3 and exclude the 5 by the outcome-blind rule "entered more than 5 minutes after creation", or restart the count at the fix. `narrative_test()` still counts all 8 until that is decided.
 - The pre-registered test, deployed 5 Dec: the paper trader in `narrative` mode enters at the 2-minute probe when the name matches a live off-platform story (score >= 2, 3+ SOL in the curve), 30% stop filled at the next 5-second mark, exit at 90% of the graduation price or after 60 minutes. Verdict after 100 entries: PASSED needs at least 8 bonds and EV > 0 with the best trade removed; otherwise FAILED and the strategy is retired. `paper-report` and the daily Telegram summary print `narrative test: N of 100 entries, X bonds (need 8), EV ..., EV without best ... -> undecided/PASSED/FAILED`. A pass is followed by a second 100 in a different month, still on paper. Do not tune anything while it runs.
-- The weekly retrain line: `held-out rug detection, last 7 days: precision .. recall .. false alarms ..`.
+- The retrain line: `held-out rug detection, last 7 days: precision .. recall .. false alarms ..`. It is sent at every retrain, which is every `--retrain-hours` (24 by default; the service does not set it), not weekly. Run by hand on 8 Dec from the droplet's data: 86 test tokens from 2 Dec, rug rate 67%, AUC 0.88, precision 94%, recall 59%, false alarms 7%, on scans that mostly lack their chain features.
 - The wallet grader keeps regrading daily (grade = (hits + base_rate x 10) / (n + 10) over a trailing 30 days; watchlist = top 30 with 5+ graded buys and a grade of at least twice the base rate, plus seeds; bots at more than 5 buys an hour or 30 a day are never alerted on).
 - Entity-resolution and 30-minute float features are accumulating labels; they postdate most of the training data and were dropped from the README evaluation rather than evaluated on a handful of rows.
 
 ## Data
 
-- Lives on the droplet in `/opt/pumpscan/data/` (hundreds of MB; `ssh pumpscan du -sh /opt/pumpscan/data` before copying). Schemas in `data/README.md`. The repository has no data.
+- Lives on the droplet in `/opt/pumpscan/data/` (hundreds of MB; `ssh pumpscan du -sh /opt/pumpscan/data` before copying). The schema file `data/README.md` was never committed (open item 10). The repository has no data.
+- Probe rows written after the 8 Dec fix carry `late_s`; `rpc_state.json` is the RPC call counter for the current UTC day (a rebuildable cache); paper positions carry `created_at` and `entry_age_s`.
 - To work on it locally: `scp -r pumpscan:/opt/pumpscan/data ./data` into the repo root (gitignored), then the `evaluation/` and `analysis/` scripts take `data` as their data directory.
 - `watch.log` is the only log. Read it over ssh; do not copy it into the repository folder.
 - The sandbox that built the project lost its files twice; the repository and the droplet are the only sources of truth. Nothing of value exists outside them.
@@ -68,19 +94,26 @@ around New Year. The repository is the portfolio write-up of the detection half.
 - The service writes to `/opt/pumpscan/watch.log`; the journal only has start/stop lines.
 - `.env` is loaded by systemd; after editing it, `systemctl restart pumpscan`.
 - After copying files to `/opt/pumpscan`, `chown -R pumpscan:pumpscan /opt/pumpscan` or the service cannot write its data.
-- Budgets in the service line: 10 scans an hour, 150 a day, 14,000 RPC calls a day (Alchemy free tier), scans for launches with 10+ SOL. The trade taps are capped at 1,500 live subscriptions.
+- Budgets in the service line: 10 scans an hour, 150 a day, 14,000 RPC calls a day (Alchemy free tier), scans for launches with 10+ SOL. Of the 14,000, the last 3,500 are for probes only (`--rpc-probe-reserve`, a default, not in the service line); probes use about 2,900 a day. The trade taps are capped at 1,500 live subscriptions.
+- The 5-minute report line ends with `N late probes, M slots skipped`. Both should stay near zero. If they grow, the loop is being held up or the RPC is failing, and the rows written meanwhile are flagged by `late_s`.
 - The PumpPortal account-trade feed carries no reserves, so `wallet_follow` prices from a curve read.
 - GeckoTerminal (minute candles for `exitstudy.py`) was reachable from the droplet, not from the build sandbox.
 - From Windows, `scp` does not expand `~` on the remote side in the way one expects; give explicit paths, and use `$env:USERPROFILE\Downloads\` locally.
+- The Windows checkout has CRLF line endings (`core.autocrlf=true`); the droplet's files are LF and match the committed blobs. Do not `scp` the working tree as it is: `deploy/setup.sh` would not run and the unit file is untested with CRLF. The 9 Dec deploy went from an LF copy (carriage returns stripped, zero CR bytes checked before copying). A `.gitattributes` with `* text=auto eol=lf` would remove the problem.
 
 ## Open items
 
 1. Rotate the Telegram bot token, the Alchemy key and the Helius key: all three were pasted into chats and the old `watch.log` carried RPC URLs with keys before redaction was added. Update `/opt/pumpscan/.env`, restart the service, confirm a Telegram line arrives.
 2. Flip the repository to public when the README is final. It is private today.
-3. The narrative verdict around New Year, then the second 100 if it passes.
-4. Re-fit the detection threshold on recent data only if the weekly line shows false alarms well above budget.
+3. The narrative verdict, then the second 100 if it passes. First decide how the 8 entries so far count (see "Running and being tested"); at one valid entry a day the first 100 take months.
+4. Re-fit the detection threshold on recent data only if the retrain line shows false alarms well above budget.
 5. README "What I'd do next": per-week evaluation table, evaluate the entity-resolution signals once they have a few thousand labels, time-series features from the probes and trade taps, cost-sensitive thresholds, cross-check the rug label against an independently curated list.
 6. Backlog from `docs/USAGE.md` (not started): funding-source tracing, front-end vs bot trade share, Jito tip detection, image hash dedupe for copycats, pump.fun official API (creator profile, callout history).
+7. The 8 Dec fixes went live 9 Dec 02:43 UTC (first report: 0 late probes, 0 slots skipped, 163 MB). Check after a day: no OOM line in `journalctl -k`, `late probes` and `slots skipped` near zero in the 5-minute report, `rpc calls today` under 14,000 at 23:00 UTC, a retrain line in Telegram.
+8. Re-run the entry and stop studies on on-time probe rows (see "What failed").
+9. The README numbers are for 30 Oct to 16 Nov. On the data to 8 Dec, `--split 2026-10-30` gives 510 test tokens, AUC 0.76, precision 80%, recall 85%, false alarms 50%; part of that is scans without chain features. Decide whether the README keeps the frozen window (and says so) or is refreshed from a new `metrics.json`.
+10. `data/README.md` does not exist: the `!data/README.md` line in `.gitignore` has no effect under the ignored `data/` directory, so the file the README points to was never committed. Write it and fix the ignore pattern (`data/*` then `!data/README.md`), checking that nothing else in `data/` becomes trackable.
+11. `book` still prints retired strategies from their stored returns (`short_avoid +0.58` is the capped figure the 5 Dec audit rejected). Filter the report to live strategies or recompute.
 
 ## Decisions and why
 

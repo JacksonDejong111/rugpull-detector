@@ -5,7 +5,10 @@ Pure python: base58 and program-derived-address math are implemented here so
 the only dependency is requests. Verified field layouts are noted inline.
 """
 
+import contextlib
 import hashlib
+import json
+import os
 import re
 import struct
 import threading
@@ -114,7 +117,9 @@ class Rpc:
     and 40 new connections, so use min_interval >= 0.26 s there; Helius free
     is 10 rps (0.1 s)."""
 
-    def __init__(self, url, timeout=20, min_interval=0.0, daily_budget=0):
+    SAVE_EVERY = 20   # calls between writes of the counter to state_path
+
+    def __init__(self, url, timeout=20, min_interval=0.0, daily_budget=0, reserve=0, state_path=None):
         self.url = url
         self.timeout = timeout
         self.min_interval = min_interval
@@ -122,27 +127,79 @@ class Rpc:
         self.calls = 0
         self.session = requests.Session()
         self.daily_budget = daily_budget   # max calls per UTC day, 0 = unlimited
+        # Part of the budget only priority() callers may spend. The watcher keeps it for the
+        # curve probes: when labeling and scans used the whole budget, the probes went dark
+        # for the rest of the UTC day and the backlog was read at midnight as if on time.
+        self.reserve = max(0, min(int(reserve or 0), daily_budget // 2)) if daily_budget else 0
+        # The counter survives a restart (a *_state.json cache): a process that is restarted
+        # eight times a day must not get eight budgets.
+        self.state_path = state_path
         self._day = None
         self.calls_today = 0
         self._lock = threading.Lock()
+        self._tl = threading.local()
+        self._load_state()
 
-    def budget_left(self):
+    @staticmethod
+    def _today():
+        return time.strftime("%Y-%m-%d", time.gmtime())
+
+    def _load_state(self):
+        if not self.state_path or not os.path.exists(self.state_path):
+            return
+        try:
+            with open(self.state_path) as fh:
+                data = json.load(fh)
+            if data.get("day") == self._today():
+                self._day, self.calls_today = data["day"], int(data.get("calls") or 0)
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def _save_state(self):
+        if not self.state_path:
+            return
+        try:
+            tmp = self.state_path + ".tmp"
+            with open(tmp, "w") as fh:
+                json.dump({"day": self._day, "calls": self.calls_today}, fh)
+            os.replace(tmp, self.state_path)
+        except OSError:
+            pass
+
+    @contextlib.contextmanager
+    def priority(self):
+        """Calls made by this thread inside the block may use the reserved part of the budget."""
+        prev = getattr(self._tl, "high", False)
+        self._tl.high = True
+        try:
+            yield self
+        finally:
+            self._tl.high = prev
+
+    def budget_left(self, high=None):
         if not self.daily_budget:
             return True
-        day = time.strftime("%Y-%m-%d", time.gmtime())
+        day = self._today()
         if day != self._day:
             self._day, self.calls_today = day, 0
-        return self.calls_today < self.daily_budget
+        if high is None:
+            high = getattr(self._tl, "high", False)
+        return self.calls_today < (self.daily_budget if high else self.daily_budget - self.reserve)
 
     def call(self, method, params):
         if not self.budget_left():
+            if self.reserve and self.budget_left(high=True):
+                raise RuntimeError("%s: daily RPC budget used (%d of %d calls; the rest is kept for probes)" % (
+                    method, self.calls_today, self.daily_budget))
             raise RuntimeError("%s: daily RPC budget (%d calls) used" % (method, self.daily_budget))
-        with self._lock:
+        with self._lock:   # the probe loop and the labeling worker share this client
             wait = self.min_interval - (time.time() - self._last)
             if wait > 0:
                 time.sleep(wait)
             self._last = time.time()
-        self.calls_today += 1
+            self.calls_today += 1
+            if self.state_path and self.calls_today % self.SAVE_EVERY == 0:
+                self._save_state()
         last_err = None
         for attempt in range(6):
             try:
