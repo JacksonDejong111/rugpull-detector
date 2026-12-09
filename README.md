@@ -199,7 +199,9 @@ links are near the bottom.
 | `charts/` | the figures above |
 | `docs/research/` | working notes written during the project, with the numbers behind the "what didn't work" section |
 | `docs/USAGE.md` | how to run the scanner and the watcher |
-| `tests/` | 33 unit tests (`python3 -m pytest tests/`) |
+| `docs/HANDOFF.md`, `CLAUDE.md` | state of the project and working rules, written for a coding agent picking it up |
+| `analysis/` | the one-off studies behind "what didn't work", re-runnable on a data directory |
+| `tests/` | 39 unit tests (`python3 -m pytest tests/`) |
 
 Python 3.12+, `pip install -r requirements.txt` (scikit-learn and matplotlib for the
 evaluation). API keys, if used, go in `.env` (see `deploy/env.example`); none are required

@@ -1,4 +1,5 @@
 # secrets and local configuration
+CLAUDE.local.md
 .env
 *.env
 !deploy/env.example
