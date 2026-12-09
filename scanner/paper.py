@@ -37,7 +37,7 @@ import os
 import threading
 import time
 
-from . import chain
+from . import chain, dataset
 
 CURVE_FEE = 0.0125
 PRIORITY_FEE_SOL = 0.002   # per transaction, tip + base fee, typical for landing on a busy curve
@@ -73,7 +73,8 @@ class PaperTrader:
                  exit_rpc=None, entry_rpc=None, max_bundled=30.0, max_dev=10.0, mode="narrative", narr_min_score=2.0):
         self.data_dir = data_dir
         # mode: "narrative" enters at the 2-minute probe when the name matches a live off-platform story
-        # (the one entry rule that beat its control: 7 bonds in 65 vs 2.5 expected, p=0.015);
+        # (the one entry rule still under test; the "7 bonds in 65 vs 2.5 expected" reading that put it
+        # here did not survive the 8 Dec audit of probe timing, see docs/HANDOFF.md);
         # "curve" is the retired 10-minute momentum rule (93 trades, -0.09 per SOL), kept for replays.
         self.mode = mode
         self.narr_min_score = narr_min_score
@@ -111,6 +112,7 @@ class PaperTrader:
         self.loss_streak = 0
         self.halted = False
         self.stats = {"entries": 0, "exits": 0, "pnl_sol": 0.0, "skipped": {}}
+        self._legacy = None     # {mint: created_at} for entries closed before positions recorded their own
         self._load_state()
 
     # --- persistence --------------------------------------------------------------
@@ -417,15 +419,71 @@ class PaperTrader:
     # the decision rule, fixed on 5 Dec 2026 before the test started
     TEST_ENTRIES = 100
     TEST_MIN_BONDS = 8
+    # Amendment of 8 Dec 2026, the owner's decision after the probe-timing audit: an entry counts
+    # only if it was taken within five minutes of the launch's creation. The registered rule
+    # enters "at the 2-minute probe"; until 9 Dec the watcher could log a probe hours late under
+    # that name, and 5 of the first 8 entries were taken 61 to 725 minutes after creation. The
+    # condition looks only at when an entry was taken, never at how it ended. It was written with
+    # those 8 outcomes known: the 5 it drops were timeouts averaging -0.13 per SOL, the 3 it keeps
+    # average -0.52, so it made the running result worse, not better.
+    TEST_MAX_ENTRY_AGE_S = 300
+
+    def _legacy_created(self):
+        """Creation times for narrative entries closed before positions recorded their own
+        (entry_age_s, from 9 Dec 2026): read once from probes.jsonl and kept in a small cache
+        file, rebuildable like the other *_state.json files."""
+        if self._legacy is None:
+            need = [t["mint"] for t in self.closed if t.get("entry_reason") == "narrative"
+                    and t.get("entry_age_s") is None and not t.get("created_at") and t.get("mint")]
+            p = self._path("paper_entry_age_state.json")
+            cache = {}
+            if os.path.exists(p):
+                try:
+                    with open(p) as fh:
+                        cache = json.load(fh)
+                except (OSError, ValueError):
+                    cache = {}
+            missing = [m for m in need if m not in cache]
+            if missing:
+                found = dataset.probe_created_at(missing, self.data_dir)
+                for m in missing:
+                    cache[m] = found.get(m)      # None: no probe row, age unknown
+                try:
+                    with open(p + ".tmp", "w") as fh:
+                        json.dump(cache, fh)
+                    os.replace(p + ".tmp", p)
+                except OSError:
+                    pass
+            self._legacy = cache
+        return self._legacy
+
+    def entry_age(self, t):
+        """Seconds from the launch's creation to the entry, or None when it cannot be known."""
+        age = t.get("entry_age_s")
+        if age is not None:
+            return age
+        created = t.get("created_at") or self._legacy_created().get(t.get("mint"))
+        if not created or not t.get("opened_at"):
+            return None
+        return t["opened_at"] - created
+
+    def test_rows(self):
+        """(counted, not counted) narrative entries. Not counted: taken more than
+        TEST_MAX_ENTRY_AGE_S after creation. An entry of unknown age is counted."""
+        rows = [t for t in self.closed if t.get("entry_reason") == "narrative"]
+        late = [t for t in rows if (self.entry_age(t) or 0) > self.TEST_MAX_ENTRY_AGE_S]
+        skip = set(id(t) for t in late)
+        return [t for t in rows if id(t) not in skip][: self.TEST_ENTRIES], late
 
     def narrative_test(self):
         """Status of the pre-registered narrative test: over the first 100 narrative
         entries, at least 8 bonds and a positive EV after dropping the best trade,
-        or the rule is retired with the others."""
-        rows = [t for t in self.closed if t.get("entry_reason") == "narrative"]
+        or the rule is retired with the others. Entries taken more than five minutes
+        after creation are not entries under the rule and are reported, not counted."""
+        rows, late = self.test_rows()
+        note = ("; %d not counted (entered more than %d min after creation)" % (len(late), self.TEST_MAX_ENTRY_AGE_S // 60)) if late else ""
         if not rows:
-            return "narrative test: 0 of %d entries closed" % self.TEST_ENTRIES
-        rows = rows[: self.TEST_ENTRIES]
+            return "narrative test: 0 of %d entries closed%s" % (self.TEST_ENTRIES, note)
         rets = sorted(t["ret"] for t in rows)
         bonds = sum(1 for t in rows if t["exit"] == "graduated")
         ev = sum(rets) / len(rets)
@@ -434,8 +492,8 @@ class PaperTrader:
             status = "undecided"
         else:
             status = "PASSED" if bonds >= self.TEST_MIN_BONDS and ev_wo > 0 else "FAILED"
-        return "narrative test: %d of %d entries, %d bonds (need %d), EV %+.3f, EV without best %+.3f -> %s" % (
-            len(rows), self.TEST_ENTRIES, bonds, self.TEST_MIN_BONDS, ev, ev_wo, status)
+        return "narrative test: %d of %d entries, %d bonds (need %d), EV %+.3f, EV without best %+.3f -> %s%s" % (
+            len(rows), self.TEST_ENTRIES, bonds, self.TEST_MIN_BONDS, ev, ev_wo, status, note)
 
     def summary(self):
         n = len(self.closed)

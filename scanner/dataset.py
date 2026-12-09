@@ -222,6 +222,28 @@ def add_probe_label(mint, outcome, data_dir=None, final_sol=None, final_progress
 _MINT_RE = re.compile(r'"mint":\s*"([^"\\]+)"')
 
 
+def probe_created_at(mints, data_dir=None):
+    """{mint: earliest created_at} for the given mints, from one streamed pass
+    over probes.jsonl. Rows of other mints are skipped from the raw line."""
+    want, out = set(mints), {}
+    p = _path("probes.jsonl", data_dir)
+    if not want or not os.path.exists(p):
+        return out
+    with open(p, errors="replace") as fh:
+        for line in fh:
+            m = _MINT_RE.search(line)
+            if not m or m.group(1) not in want:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            c = row.get("created_at")
+            if c and (row["mint"] not in out or c < out[row["mint"]]):
+                out[row["mint"]] = c
+    return out
+
+
 def unlabeled_probe_mints(min_age_hours=24, data_dir=None):
     """Mints with probes older than min_age_hours and no probe label yet.
     Streams both files: only the labeled mints (a set) and the unlabeled ones

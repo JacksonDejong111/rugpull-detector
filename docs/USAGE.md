@@ -256,12 +256,15 @@ which now also prints EV with the best trade removed.
 The retired strategies are gone from `default_strategies()`; the book measures two things:
 
 - `narrative_first`: enter at the 2-minute probe when the name matches a live off-platform
-  story. 65 live entries bonded 7 times where the same entries without the filter would be
-  expected to bond 2.5 times (p = 0.015), but the EV (+0.22) is two trades. It now runs in
-  the paper trader with 5-second exits (`--paper-mode narrative`, 3+ SOL, 30% stop, 60-min
-  hold) under a decision rule fixed in advance: over the first 100 entries, at least 8
-  bonds and a positive EV after dropping the best trade, or it is retired. `paper-report`
-  and the daily summary print the status (`narrative test: 23 of 100 entries, ...`).
+  story. The 5 Dec reading (65 entries, 7 bonds where 2.5 were expected, p = 0.015) did not
+  survive the 8 Dec audit: only 22 of 73 entries were taken at a real 2-minute probe, with
+  3 bonds and a negative EV without the best trade. It runs in the paper trader with
+  5-second exits (`--paper-mode narrative`, 3+ SOL, 30% stop, 60-min hold) under a decision
+  rule fixed in advance: over the first 100 entries, at least 8 bonds and a positive EV
+  after dropping the best trade, or it is retired. An entry counts only if it was taken
+  within 5 minutes of the launch's creation (amendment of 8 Dec 2026; `paper-report` lists
+  the ones not counted). `paper-report` and the daily summary print the status
+  (`narrative test: 3 of 100 entries, ... -> undecided; 5 not counted (...)`).
 - `wallet_follow`: a graded wallet's buy, priced from a curve read when the account feed
   has no reserves. The grader's first 11 days found no wallet worth following and 19 crews;
   `known_crews` is a provisional scoring rule until the weekly evaluation measures it.

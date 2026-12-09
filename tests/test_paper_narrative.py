@@ -1,6 +1,9 @@
 """Paper trader in narrative mode, the pre-registered test, uncapped shorts and manufactured-price exclusion in the book."""
+import json
+import os
 import time
 
+from scanner import dataset
 from scanner import strategies as S
 from scanner.book import Book
 from scanner.paper import PaperTrader
@@ -80,6 +83,57 @@ def test_book_excludes_manufactured_prices_from_the_report():
     assert s["n"] == 1 and s["manufactured"] == 1 and s["ev"] < 0
     assert b.summary("test", include_manufactured=True)["n"] == 2
     assert "manufactured" in b.report()
+
+
+def _trade(mint, age, ret, how, now=1_000_000.0):
+    return {"mint": mint, "ret": ret, "exit": how, "entry_reason": "narrative", "opened_at": now - 600, "closed_at": now, "entry_age_s": age}
+
+
+def test_entries_taken_long_after_creation_are_not_counted(tmp_path):
+    p = PaperTrader(str(tmp_path), mode="narrative")
+    p.closed = [_trade("ok1", 130.0, -0.3, "stop"), _trade("late1", 7200.0, 9.0, "graduated"),
+                _trade("ok2", 300.0, 0.5, "graduated"), _trade("late2", 301.0, -0.03, "timeout")]
+    counted, late = p.test_rows()
+    assert [t["mint"] for t in counted] == ["ok1", "ok2"] and [t["mint"] for t in late] == ["late1", "late2"]
+    txt = p.narrative_test()
+    # timing decides, not the result: the +900% trade taken two hours late is out like the flat one
+    assert "2 of 100 entries, 1 bonds" in txt and "EV +0.100" in txt and "undecided" in txt
+    assert txt.endswith("2 not counted (entered more than 5 min after creation)")
+    # the verdict is read on the first 100 counted entries; late ones neither fill the window nor move it
+    p.closed = ([_trade("l%d" % i, 9000.0, -0.9, "stop") for i in range(50)]
+                + [_trade("c%d" % i, 125.0, (3.5 if i < 10 else -0.3), "graduated" if i < 10 else "stop") for i in range(100)])
+    txt = p.narrative_test()
+    assert "100 of 100 entries, 10 bonds" in txt and "PASSED" in txt and "50 not counted" in txt
+    p.closed = [_trade("l%d" % i, 9000.0, 5.0, "graduated") for i in range(200)]
+    assert p.narrative_test().startswith("narrative test: 0 of 100 entries closed; 200 not counted")
+
+
+def test_entries_older_than_the_age_record_are_aged_from_the_probe_log(tmp_path):
+    d = str(tmp_path)
+    created = 2_000_000.0
+    with open(tmp_path / "probes.jsonl", "w") as fh:
+        fh.write(json.dumps({"mint": "STALE", "created_at": created, "t_minutes": 2, "probed_at": created + 6 * 3600}) + "\n")
+        fh.write(json.dumps({"mint": "FRESH", "created_at": created + 5, "t_minutes": 10, "probed_at": created + 610}) + "\n")
+        fh.write(json.dumps({"mint": "FRESH", "created_at": created, "t_minutes": 2, "probed_at": created + 135}) + "\n")
+        fh.write(json.dumps({"mint": "OTHER", "created_at": created, "t_minutes": 2}) + "\n")
+        fh.write('{"mint": "STALE", "created_at": 1')          # a line cut short by a kill
+    assert dataset.probe_created_at(["STALE", "FRESH", "NOROW"], d) == {"STALE": created, "FRESH": created}
+    with open(tmp_path / "paper_trades.jsonl", "w") as fh:
+        for mint, opened in (("STALE", created + 6 * 3600), ("FRESH", created + 135), ("NOROW", created + 135)):
+            fh.write(json.dumps({"mint": mint, "opened_at": int(opened), "closed_at": int(opened) + 600, "ret": -0.1, "pnl_sol": -0.01,
+                                 "exit": "timeout", "entry_reason": "narrative", "stake_sol": 0.1}) + "\n")
+        fh.write(json.dumps({"mint": "CURVE", "opened_at": int(created), "closed_at": int(created) + 600, "ret": 0.2, "pnl_sol": 0.02,
+                             "exit": "graduated", "entry_reason": "curve", "stake_sol": 0.1}) + "\n")
+    p = PaperTrader(d, mode="narrative")
+    counted, late = p.test_rows()
+    assert [t["mint"] for t in late] == ["STALE"] and [t["mint"] for t in counted] == ["FRESH", "NOROW"]
+    assert p.entry_age(late[0]) == 6 * 3600 and p.entry_age(counted[0]) == 135 and p.entry_age(counted[1]) is None   # unknown age is counted
+    assert "2 of 100 entries" in p.narrative_test() and "1 not counted" in p.narrative_test()
+    assert "4 trades" in p.summary()                            # the overall paper line still covers every trade
+    # the lookup is kept in a small cache file: the next start does not read the probe log again
+    assert json.load(open(tmp_path / "paper_entry_age_state.json")) == {"STALE": created, "FRESH": created, "NOROW": None}
+    os.remove(tmp_path / "probes.jsonl")
+    assert "1 not counted" in PaperTrader(d, mode="narrative").narrative_test()
 
 
 def test_default_strategies_are_the_two_live_tests():

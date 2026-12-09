@@ -26,7 +26,7 @@ or the paper trader.
 - `evaluation/evaluate_rugpull.py`: the held-out evaluation (time split, precision / recall / false-alarm rate, charts, `metrics.json`); `run()` is also called by the weekly retrain.
 - `train.py`, `evaluate.py`, `backtest.py`, `replay.py`, `exitstudy.py`: models, drift checks, replays, the minute-candle exit study.
 - `analysis/`: the one-off studies behind the "what didn't work" conclusions; re-runnable on `data/`.
-- `deploy/`: `setup.sh`, `pumpscan.service`, `env.example`. `tests/`: 54 tests (4 need scikit-learn and are skipped without it).
+- `deploy/`: `setup.sh`, `pumpscan.service`, `env.example`. `tests/`: 56 tests (4 need scikit-learn and are skipped without it).
 - `docs/USAGE.md`: operator manual. `docs/research/`: findings with the numbers. `data/README.md`: file schemas.
 
 ## Commands
@@ -65,7 +65,7 @@ Check on it: `ssh pumpscan "tail -n 50 /opt/pumpscan/watch.log"` and
 1. Never commit `.env`, `data/`, logs, API keys, the droplet IP, or the owner's personal email. Commits use the GitHub noreply identity already in the history. `.gitignore` is the guard; do not weaken it. If a key or IP shows up in a file, a log paste or a test fixture, stop and say so before doing anything else.
 2. Never print RPC URLs or keys. Errors pass through `chain.redact()`; the watch log once leaked keys, which is why this exists.
 3. Paper only. No wallet private keys, no transaction signing, no swap code, no "execute" flag, ever. If asked, say the project is paper-only by design and stop there.
-4. The narrative paper test is pre-registered: over the first 100 entries, at least 8 bonds and a positive EV with the best trade removed, or the strategy is retired. Until `paper-report` prints PASSED or FAILED, do not change `NarrativeFirst` or `PaperTrader` parameters (min SOL, stop, hold, score threshold), the entry rule or the exit marks. A pass is followed by a second 100 entries in a different month, still on paper.
+4. The narrative paper test is pre-registered: over the first 100 entries, at least 8 bonds and a positive EV with the best trade removed, or the strategy is retired. One amendment, the owner's on 8 Dec 2026: an entry counts only if it was taken within 5 minutes of the launch's creation (`PaperTrader.TEST_MAX_ENTRY_AGE_S`), which drops 5 entries made hours late by the probe-timing fault; do not add another condition. Until `paper-report` prints PASSED or FAILED, do not change `NarrativeFirst` or `PaperTrader` parameters (min SOL, stop, hold, score threshold), the entry rule or the exit marks. A pass is followed by a second 100 entries in a different month, still on paper.
 5. Do not re-add retired ideas without new evidence: curve-momentum entries at any size or time, take-profit ladders, stop-level tuning, shorting AVOIDs, following top-graded wallets, "first to a trending name". The numbers are in docs/HANDOFF.md and `docs/research/`.
 6. A new signal is measured before it is believed: `features.py` (None when unknown) -> a `scoring.py` rule (unknown features never fire) -> the weekly held-out line and the book judge it. Never use a feature that depends on the outcome window.
 7. Split by time, never randomly. Training data is earlier than test data.

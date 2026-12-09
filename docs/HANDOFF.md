@@ -30,6 +30,7 @@ write-up of the detection half.
 - 5 Dec: book audit. Two "positive" strategies were artifacts; shorts uncapped, manufactured prices flagged, retired strategies removed, the narrative paper test pre-registered and deployed.
 
 - 8 Dec: audit of the live service after repeated crashes. Memory, probe-timing and RPC-budget faults fixed in the repository (tests 39 to 54). Deployed 9 Dec 02:43 UTC.
+- 8 Dec: the narrative test's counting rule amended by the owner (entries taken within 5 minutes of creation only; 3 of the first 8 count). Tests 56.
 
 ## The 8 Dec audit
 
@@ -47,7 +48,7 @@ What the fix does (`scanner/dataset.py`, `chain.py`, `watch.py`, `train.py`, `te
 - `created_at` is the feed arrival time. Every probe row has `late_s`; a probe over 60 s late is recorded and marks open positions but is not a decision point (no paper entry, no strategy entry, no alert, no scan), and a missed slot is skipped, never back-filled. `dataset.probe_late_s(row)` derives lateness for older rows, where it is only as good as their `created_at`.
 - 3,500 of the daily RPC calls are kept for probes (`--rpc-probe-reserve`); scans pause instead of running without chain reads; the counter is kept in `data/rpc_state.json` across restarts.
 - Labeling and the retrain run in a worker thread (label events are applied by the main loop); the next pass starts an hour after the last one ended; scans still undecided a week after they were due are not re-checked (24 a pass instead of 588); one scan per loop pass.
-- Paper positions record `created_at` and `entry_age_s`. No `PaperTrader` or `NarrativeFirst` parameter, entry rule or exit mark was changed: a probe taken hours late was never the 2-minute probe the registered rule names.
+- Paper positions record `created_at` and `entry_age_s`. No `PaperTrader` or `NarrativeFirst` parameter, entry rule or exit mark was changed: a probe taken hours late was never the 2-minute probe the registered rule names. The one change to the test itself is the owner's amendment on which entries count (see "Running and being tested").
 
 ## Settled (do not re-derive)
 
@@ -75,7 +76,7 @@ The curve-entry and stop studies below were run on probe rows that the 8 Dec aud
 ## Running and being tested
 
 - `narrative_first` in the book (8 Dec): 73 entries, 7 bonds, EV +0.15 per SOL, +0.04 without the best trade. Only 22 of the 73 were taken at a real 2-minute probe: 3 bonds, EV +0.09, -0.18 without the best trade, and all 3 bonds had 10+ SOL in the curve at entry (the 12 entries with 3-10 SOL had none). The earlier "7 bonds where 2.5 were expected, p = 0.015" counted 4 bonds entered hours late or at an unknown creation time; do not quote it.
-- The paper test on 8 Dec: 8 entries, 0 bonds, EV -0.28. Five of the 8 were entered 61 to 725 minutes after creation in midnight flushes (all timed out flat); the 3 real ones (2.2-2.5 minutes after creation) are 0 bonds, EV -0.52. Six of the 8 matched on one Hacker News word. Open decision for the owner: keep the 3 and exclude the 5 by the outcome-blind rule "entered more than 5 minutes after creation", or restart the count at the fix. `narrative_test()` still counts all 8 until that is decided.
+- The paper test on 8 Dec: 8 entries, 0 bonds, EV -0.28. Five of the 8 were entered 61 to 725 minutes after creation in midnight flushes (all timed out flat); the 3 real ones (2.2-2.5 minutes after creation) are 0 bonds, EV -0.52. Six of the 8 matched on one Hacker News word. The owner's decision on 8 Dec: an entry counts only if it was taken within 5 minutes of creation (`PaperTrader.TEST_MAX_ENTRY_AGE_S = 300`). The 5 late ones are printed by `paper-report` as "not counted" and the line now reads `narrative test: 3 of 100 entries, 0 bonds (need 8), EV -0.518, EV without best -0.628 -> undecided; 5 not counted (entered more than 5 min after creation)`. The condition was written with the 8 outcomes known; it looks only at entry timing, and it made the running EV worse (the 5 dropped average -0.13, the 3 kept -0.52). Since the 9 Dec deploy an entry can only be taken on an on-time probe, so every new entry meets it.
 - The pre-registered test, deployed 5 Dec: the paper trader in `narrative` mode enters at the 2-minute probe when the name matches a live off-platform story (score >= 2, 3+ SOL in the curve), 30% stop filled at the next 5-second mark, exit at 90% of the graduation price or after 60 minutes. Verdict after 100 entries: PASSED needs at least 8 bonds and EV > 0 with the best trade removed; otherwise FAILED and the strategy is retired. `paper-report` and the daily Telegram summary print `narrative test: N of 100 entries, X bonds (need 8), EV ..., EV without best ... -> undecided/PASSED/FAILED`. A pass is followed by a second 100 in a different month, still on paper. Do not tune anything while it runs.
 - The retrain line: `held-out rug detection, last 7 days: precision .. recall .. false alarms ..`. It is sent at every retrain, which is every `--retrain-hours` (24 by default; the service does not set it), not weekly. Run by hand on 8 Dec from the droplet's data: 86 test tokens from 2 Dec, rug rate 67%, AUC 0.88, precision 94%, recall 59%, false alarms 7%, on scans that mostly lack their chain features.
 - The wallet grader keeps regrading daily (grade = (hits + base_rate x 10) / (n + 10) over a trailing 30 days; watchlist = top 30 with 5+ graded buys and a grade of at least twice the base rate, plus seeds; bots at more than 5 buys an hour or 30 a day are never alerted on).
@@ -105,7 +106,7 @@ The curve-entry and stop studies below were run on probe rows that the 8 Dec aud
 
 1. Rotate the Telegram bot token, the Alchemy key and the Helius key: all three were pasted into chats and the old `watch.log` carried RPC URLs with keys before redaction was added. Update `/opt/pumpscan/.env`, restart the service, confirm a Telegram line arrives.
 2. Flip the repository to public when the README is final. It is private today.
-3. The narrative verdict, then the second 100 if it passes. First decide how the 8 entries so far count (see "Running and being tested"); at one valid entry a day the first 100 take months.
+3. The narrative verdict, then the second 100 if it passes. It stands at 3 of 100 after the 8 Dec amendment (see "Running and being tested"); at one valid entry a day the first 100 take months.
 4. Re-fit the detection threshold on recent data only if the retrain line shows false alarms well above budget.
 5. README "What I'd do next": per-week evaluation table, evaluate the entity-resolution signals once they have a few thousand labels, time-series features from the probes and trade taps, cost-sensitive thresholds, cross-check the rug label against an independently curated list.
 6. Backlog from `docs/USAGE.md` (not started): funding-source tracing, front-end vs bot trade share, Jito tip detection, image hash dedupe for copycats, pump.fun official API (creator profile, callout history).
@@ -122,6 +123,7 @@ The curve-entry and stop studies below were run on probe rows that the 8 Dec aud
 - `pool_pump` uses two conditions (bonding time, cap) instead of the three in the original note because the two alone separate 864 of 876 with zero false positives on the 13 real curves.
 - Narrative scoring matches on words coin names rarely carry (`common_words.txt`, Zipf >= 4.5), gates stories to under 0.5 launches an hour, and warms up for 24 hours, because the raw feeds were all noise.
 - Wallet grades are shrunk toward a measured base rate so a 3-for-3 wallet sits below a 30-for-100 one and grades stay relative to the current market. Seeds alert on faith only until they have 5 graded buys.
+- The narrative test counts only entries taken within 5 minutes of creation (8 Dec amendment). The alternative was restarting the count; keeping the 3 real entries and dropping the 5 stale ones by a timing-only rule loses no valid data and cannot be steered by results. Ages for the 8 entries that predate the recorded `entry_age_s` come from `probes.jsonl` and are cached in `paper_entry_age_state.json`.
 - Shorts are uncapped and manufactured prices are flagged because both artifacts had made losing lines look profitable. The book report prints EV with the best trade removed for the same reason.
 - The paper trader marks at 5-second intervals while the book marks at the probes, so the paper trader is the finer judge of the same strategy.
 - Everything is paper. The detection result is real and publishable; the trading result so far is that there is nothing to trade.

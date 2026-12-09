@@ -227,9 +227,12 @@ def cmd_paper_report(args):
     if not p.closed:
         return
     import statistics
-    narr = [t for t in p.closed if t.get("entry_reason") == "narrative"]
+    narr, late = p.test_rows()
+    for t in late:
+        print("  not counted: %-10s entered %4.0f min after creation, exit %s, ret %+.3f" % (
+            t.get("symbol") or t["mint"][:8], p.entry_age(t) / 60.0, t["exit"], t["ret"]))
     if narr:
-        print("narrative entries (%d): bonds %d, EV %+.3f; by story source:" % (
+        print("narrative test entries (%d): bonds %d, EV %+.3f; by story source:" % (
             len(narr), sum(1 for t in narr if t["exit"] == "graduated"), statistics.mean(t["ret"] for t in narr)))
         by_src = {}
         for t in narr:
