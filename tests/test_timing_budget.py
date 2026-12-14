@@ -182,7 +182,8 @@ class _Session:
 
 def test_rpc_budget_keeps_a_reserve_for_probes_and_survives_a_restart(tmp_path):
     path = str(tmp_path / "rpc_state.json")
-    rpc = chain.Rpc("http://unused", daily_budget=10, reserve=4, state_path=path)
+    midnight = lambda: 20_000 * 86400.0                  # 00:00 UTC: the whole reserve is still held back
+    rpc = chain.Rpc("http://unused", daily_budget=10, reserve=4, state_path=path, clock=midnight)
     rpc.SAVE_EVERY = 1
     rpc.session = _Session()
     for _ in range(6):
@@ -205,11 +206,11 @@ def test_rpc_budget_keeps_a_reserve_for_probes_and_survives_a_restart(tmp_path):
         t.join()
     assert seen == [False]
     # a restart on the same UTC day carries the count on; a file from another day is ignored
-    again = chain.Rpc("http://unused", daily_budget=10, reserve=4, state_path=path)
+    again = chain.Rpc("http://unused", daily_budget=10, reserve=4, state_path=path, clock=midnight)
     assert again.calls_today == 10 and not again.budget_left(high=True)
     with open(path, "w") as fh:
         json.dump({"day": "2000-01-01", "calls": 10}, fh)
-    assert chain.Rpc("http://unused", daily_budget=10, reserve=4, state_path=path).calls_today == 0
+    assert chain.Rpc("http://unused", daily_budget=10, reserve=4, state_path=path, clock=midnight).calls_today == 0
     # the reserve is at most half the budget; no budget means no limit
     assert chain.Rpc("http://unused", daily_budget=10, reserve=99).reserve == 5
     assert chain.Rpc("http://unused").budget_left()
@@ -322,3 +323,62 @@ def test_a_bond_found_by_a_late_probe_is_not_a_self_bond(tmp_path):
     o = Outcomes(str(tmp_path))
     o.refresh()
     assert o.get("LATEBOND") == "hit" and o.get("LATENEW") == "hit" and o.get("SELF") == "flat"
+
+
+def test_the_probe_reserve_shrinks_as_the_utc_day_runs_out():
+    """Held flat, the reserve stopped scans and labeling at 10,500 of 14,000 calls every evening
+    while the probes had far more left than the rest of the day could use."""
+    day = 20_000 * 86400.0
+    t = [day]
+    rpc = chain.Rpc("http://unused", daily_budget=14000, reserve=3500, clock=lambda: t[0])
+    rpc.session = _Session()
+    assert (rpc.reserve_now(), rpc.room(), rpc.room(high=True)) == (3500, 10500, 14000)
+    t[0] = day + 12 * 3600
+    assert (rpc.reserve_now(), rpc.room()) == (1750, 12250)
+    # the evening of 14 Dec 2026: 10,500 calls made by 19:03 UTC, and no scan until midnight
+    t[0] = day + 19 * 3600 + 180
+    rpc.calls_today = 10500
+    assert rpc.reserve_now() == 722 and rpc.room() == 2778 and rpc.budget_left()
+    rpc.call("getAccountInfo", [])                       # a scan's read goes through
+    t[0] = day + 86399
+    assert rpc.reserve_now() == 1
+    # whoever else spends all it may, a probe a tick (120 calls an hour) is never refused
+    t[0], rpc.calls_today = day, 0
+    refused = 0
+    for tick in range(2880):
+        t[0] = day + tick * 30
+        rpc.calls_today += rpc.room()                    # scans and labeling take everything allowed
+        assert rpc.room() == 0 and not rpc.budget_left()
+        with rpc.priority():
+            try:
+                rpc.call("getMultipleAccounts", [])
+            except RuntimeError:
+                refused += 1
+    assert refused == 0 and rpc.calls_today <= 14000 and rpc.session.n == 2881
+    # the next UTC day starts from nothing, with the whole reserve held back again
+    t[0] = day + 86400 + 5
+    assert (rpc.room(), rpc.room(high=True), rpc.calls_today) == (10500, 14000, 0)
+    # no reserve, or no budget: nothing to shrink
+    assert chain.Rpc("http://unused", daily_budget=100, clock=lambda: day).room() == 100
+    assert chain.Rpc("http://unused").room() is None and chain.Rpc("http://unused").reserve_now() == 0
+
+
+def test_a_scan_starts_only_with_room_for_all_of_its_rpc_reads(tmp_path):
+    w, scans = make_watcher(tmp_path)
+    day = 20_000 * 86400.0
+    t0 = day + 20 * 3600                                 # 20:00 UTC
+    w.rpc = chain.Rpc("http://unused", daily_budget=14000, reserve=3500, clock=lambda: t0)
+    assert w.rpc.reserve_now() == 584                    # four hours of probes still to come
+    w.rpc.calls_today = 10600                            # past 10,500: a flat reserve had stopped the scans here
+    w.ingest({"txType": "migrate", "mint": "A", "pool": "pump-amm"}, now=t0)
+    w.run_due_scans(now=t0 + 5)
+    assert scans == ["A"]
+    # fewer calls left than a scan makes: it is not started, to be cut off halfway
+    w.rpc.calls_today = 14000 - 584 - (watch.SCAN_RPC_ROOM - 1)
+    w.ingest({"txType": "migrate", "mint": "B", "pool": "pump-amm"}, now=t0 + 100)
+    w.run_due_scans(now=t0 + 105)
+    assert scans == ["A"] and w.rpc.budget_left() and not w._rpc_room_for_scan()
+    assert w._queue_entry_scan("E", now=t0 + 106) is False and w.stats["entry_scans_missed"] == 1
+    w.rpc.calls_today -= 1                               # one call more room: enough
+    w.run_due_scans(now=t0 + 110)
+    assert scans == ["A", "B"]

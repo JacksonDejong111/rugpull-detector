@@ -8,6 +8,7 @@ the only dependency is requests. Verified field layouts are noted inline.
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import struct
@@ -119,7 +120,8 @@ class Rpc:
 
     SAVE_EVERY = 20   # calls between writes of the counter to state_path
 
-    def __init__(self, url, timeout=20, min_interval=0.0, daily_budget=0, reserve=0, state_path=None):
+    def __init__(self, url, timeout=20, min_interval=0.0, daily_budget=0, reserve=0, state_path=None, clock=None):
+        self._clock = clock or time.time
         self.url = url
         self.timeout = timeout
         self.min_interval = min_interval
@@ -130,6 +132,8 @@ class Rpc:
         # Part of the budget only priority() callers may spend. The watcher keeps it for the
         # curve probes: when labeling and scans used the whole budget, the probes went dark
         # for the rest of the UTC day and the backlog was read at midnight as if on time.
+        # It is what the probes need for a whole UTC day; how much of it is still held back
+        # at a given moment is reserve_now().
         self.reserve = max(0, min(int(reserve or 0), daily_budget // 2)) if daily_budget else 0
         # The counter survives a restart (a *_state.json cache): a process that is restarted
         # eight times a day must not get eight budgets.
@@ -140,9 +144,8 @@ class Rpc:
         self._tl = threading.local()
         self._load_state()
 
-    @staticmethod
-    def _today():
-        return time.strftime("%Y-%m-%d", time.gmtime())
+    def _today(self):
+        return time.strftime("%Y-%m-%d", time.gmtime(self._clock()))
 
     def _load_state(self):
         if not self.state_path or not os.path.exists(self.state_path):
@@ -176,15 +179,34 @@ class Rpc:
         finally:
             self._tl.high = prev
 
-    def budget_left(self, high=None):
+    def reserve_now(self):
+        """The part of the budget kept for priority() callers at this moment: the whole
+        reserve at 00:00 UTC, half at noon, nothing at midnight, because what the probes
+        still need shrinks as the day runs out. Held flat, a 3,500-call reserve stopped
+        scans and labeling at 10,500 calls every evening (19:00 to 21:20 UTC on 10 to 14
+        Dec 2026) while the probes, at about 120 calls an hour, had 3,000 more than the
+        rest of the day could use."""
+        if not self.reserve:
+            return 0
+        left = 86400.0 - (self._clock() % 86400.0)
+        return int(math.ceil(self.reserve * left / 86400.0))
+
+    def room(self, high=None):
+        """Calls this caller may still make today: up to the whole budget for a priority()
+        caller, up to the budget less reserve_now() for anyone else. None without a budget."""
         if not self.daily_budget:
-            return True
+            return None
         day = self._today()
         if day != self._day:
             self._day, self.calls_today = day, 0
         if high is None:
             high = getattr(self._tl, "high", False)
-        return self.calls_today < (self.daily_budget if high else self.daily_budget - self.reserve)
+        limit = self.daily_budget if high else self.daily_budget - self.reserve_now()
+        return max(0, limit - self.calls_today)
+
+    def budget_left(self, high=None):
+        left = self.room(high)
+        return left is None or left > 0
 
     def call(self, method, params):
         if not self.budget_left():

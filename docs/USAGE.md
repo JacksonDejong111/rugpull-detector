@@ -75,9 +75,14 @@ watcher protects them:
   When a study keys on `t_minutes`, filter on `late_s` (`dataset.probe_late_s(row)` derives
   it for rows written before 9 Dec 2026, where it is only as good as their `created_at`).
 - `--rpc-daily-calls N` caps RPC calls per UTC day; `--rpc-probe-reserve R` (default 3500,
-  at most half the cap) keeps the last R of them for probes. Scans and labeling stop at
-  N - R; scans are paused rather than run without their chain reads. The count is kept in
-  `data/rpc_state.json` so a restart does not start a new budget.
+  at most half the cap) is what a full UTC day of probes needs, with some margin (they use
+  about 120 calls an hour). The share of R for the hours still to come is held back from
+  scans and labeling: all of it at 00:00 UTC, half at noon, none at midnight. So scans and
+  labeling may spend N - R at the start of the day and nearly N by its end. Held flat, as
+  it was until 14 Dec 2026, the reserve stopped them at N - R every evening with thousands
+  of calls unused. A scan starts only with 150 calls of room left, so none is cut off
+  halfway; scans are paused rather than run without their chain reads. The count is kept
+  in `data/rpc_state.json` so a restart does not start a new budget.
 - The hourly labeling pass and the model refit run in a worker thread; the next pass starts
   an hour after the last one ended. Scans still undecided a week after they were due are no
   longer re-checked. One scan runs per loop pass, with a probe tick in between.

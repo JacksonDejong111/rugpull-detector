@@ -31,6 +31,7 @@ def _log(msg):
 # on a story match. Such a scan is a record and nothing else: see Watcher._queue_entry_scan.
 ENTRY_SCAN_REASON = "narrative-entry"
 AT_MIGRATION_MAX_LATE_S = 900   # an "at-migration" scan that could not start within 15 minutes is not one: dropped, not run late
+SCAN_RPC_ROOM = 150             # a scan starts only with this many RPC calls left to it today: one cut off halfway is blanks
 # The crowd snapshot (scanner/crowd.py): trade counts, volume and holders at the 2-minute probe.
 CROWD_BATCH = 30                # DexScreener takes 30 mints a call
 CROWD_MAX_LATE_S = 45           # a read that would start this long after the probe is not the 2-minute picture: skipped
@@ -695,6 +696,18 @@ class Watcher:
 
     # --- scanning ---------------------------------------------------------------------
 
+    def _rpc_room_for_scan(self):
+        """Whether the RPC calls left today for anything but probes cover a whole scan. The
+        part kept for the probes shrinks through the UTC day (chain.Rpc.reserve_now), so on
+        a busy evening the room reopens a few calls at a time; a scan started on a few calls
+        would lose its chain reads halfway, hence SCAN_RPC_ROOM and not merely "any left"."""
+        room = getattr(self.rpc, "room", None)
+        if room is not None:
+            left = room()
+            return left is None or left >= SCAN_RPC_ROOM
+        budget_left = getattr(self.rpc, "budget_left", None)
+        return budget_left is None or bool(budget_left())
+
     def _scan_gap(self):
         """Seconds between scan starts: the hourly and the daily budget spread evenly over the
         clock, so that each slot can go to a coin that has just become due. Opening an hour's
@@ -728,8 +741,7 @@ class Watcher:
         day = time.strftime("%Y-%m-%d", time.gmtime(now))
         if day != self.scan_day:
             self.scan_day, self.scans_today = day, 0
-        budget_left = getattr(self.rpc, "budget_left", None)
-        if ready and budget_left is not None and not budget_left():
+        if ready and not self._rpc_room_for_scan():
             # A scan without its RPC reads has no holder, bundle or early-buyer features. Those
             # blanks looked like data (they were median-imputed downstream), so do not scan at all.
             if now - getattr(self, "_last_scan_budget_log", 0) >= 3600:
@@ -935,11 +947,10 @@ class Watcher:
         day = time.strftime("%Y-%m-%d", time.gmtime(now))
         if day != self._entry_scan_day:
             self._entry_scan_day, self._entry_scans_today = day, 0
-        budget_left = getattr(self.rpc, "budget_left", None)
         why = None
         if self._entry_scans_today >= self.entry_scans_per_day:
             why = "%d already taken today" % self._entry_scans_today
-        elif budget_left is not None and not budget_left():
+        elif not self._rpc_room_for_scan():
             why = "the RPC budget left today is kept for probes"
         if why:
             self.stats["entry_scans_missed"] = self.stats.get("entry_scans_missed", 0) + 1
