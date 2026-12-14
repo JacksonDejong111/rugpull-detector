@@ -225,10 +225,15 @@ Who is worth following is decided by what their coins did, not by a label
 (`scanner/wallets.py`):
 
 - **Recording.** Every full scan already walks a coin's first buyers (the bundle and
-  sniper window); those wallets are recorded against the coin. Every coin with 2+ SOL at
-  the 2-minute probe gets a trade tap for its next ~28 minutes (`subscribeTokenTrade`
-  on the PumpPortal socket, free) and its first 20 buyers plus any 1+ SOL buyer are
-  recorded too. Watched wallets' own buys are recorded as they happen.
+  sniper window); those wallets are recorded against the coin. That is the only
+  recording that works. The trade tap (`subscribeTokenTrade` on the PumpPortal socket
+  for every coin with 2+ SOL at the 2-minute probe) and the live feed of watched
+  wallets' buys (`subscribeAccountTrade`) were built when PumpPortal served them free.
+  It now refuses both unless the socket is opened with an API key funded with SOL, and
+  neither has ever recorded a trade on the droplet (found 14 Dec 2026). The watcher logs
+  the refusal once, stops subscribing, and the 5-minute line says `trade feed refused by
+  PumpPortal`. A funded key is a trading credential; this project is paper-only and does
+  not hold one.
 - **Grading.** When a coin's outcome arrives (probe label a day later, 1-day label),
   every wallet early on it is scored: hit = crowd graduation or alive a day later, rug =
   rugged/dead/gone. A wallet's grade is a shrunken hit rate over a trailing 30 days,
@@ -242,7 +247,9 @@ Who is worth following is decided by what their coins did, not by a label
   full scan, marks the coin's probes (`watched_buys`, `watched_grade_max`,
   `watched_first_age`) and opens a `wallet_follow` paper position at that trade's curve
   price (30% stop, exit at 90% of graduation or 30 minutes; marked at the 2/10/30-minute
-  probes). At most 3 alerts per wallet per hour, one per coin.
+  probes). At most 3 alerts per wallet per hour, one per coin. None of this has happened
+  live: with the trade feed refused, no watched wallet's buy has ever arrived, and
+  `wallet_follow` has no positions.
 - **Seeds.** `data/callers.txt`, one wallet per line with an optional handle
   (`<wallet> ansem`). Seeds alert on faith until they have 5 graded buys, then on record
   only; a seed that proves bad stops alerting and leaves the list. To find seeds from the
@@ -257,6 +264,35 @@ Who is worth following is decided by what their coins did, not by a label
 The grader finds wallets that are early on coins that work. It cannot tell a skilled
 wallet from one that knows it is watched and sells into its followers; the
 `wallet_follow` line in `book` is the only judge of that.
+
+### The crowd snapshot (record only)
+
+For every coin with 3+ SOL in its curve at an on-time 2-minute probe the watcher writes
+one row to `data/crowd.jsonl` (`scanner/crowd.py`):
+
+- from DexScreener, one call for up to 30 coins: `buys`, `sells` and `volume_usd` of the
+  bonding-curve pair since the coin was created, with `price_native` and
+  `pair_created_at`;
+- from RugCheck, one call a coin: `holders` (its total, which counts the curve's own
+  account as one), `top1_pct` and `top10_pct` of the total supply with the curve left
+  out, and `top1_circ_pct` and `top10_circ_pct` of the tokens sold so far;
+- the timing: `age_s` (creation to the DexScreener answer), `read_late_s` (probe to that
+  answer), `holders_late_s`, and `dex` and `rc`, which say `ok` or why a read is blank
+  (`not listed`, `skipped: late`, `skipped: rugcheck paused`, or the error).
+
+The reads run in a worker thread, so the probe loop makes no HTTP call for them, and
+they use none of the RPC budget. A coin whose turn comes more than 45 s after its probe
+is recorded as blanks, and RugCheck is left alone for ten minutes after a 429 so the
+scans keep their source. There is no command-line flag for it; `cfg["crowd"] = False`
+turns it off.
+
+Nothing reads the file back: no rule, no strategy, no paper-trader input, no alert. The
+question it exists to answer, and the bar for an answer, are in
+`analysis/crowd2m.py`: within the same SOL level, does the half with more trades,
+volume or holders bond often enough to pay? Run it after a week of rows.
+
+Not in the snapshot: distinct traders who have already sold (that needs the per-trade
+stream PumpPortal charges for) and pump.fun's viewer count (behind Cloudflare).
 
 ### Manufactured market caps, the float at 30 minutes, calendar themes
 

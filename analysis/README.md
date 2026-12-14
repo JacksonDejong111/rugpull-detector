@@ -3,8 +3,8 @@
 One-off studies behind the "what didn't work" conclusions in the README and
 docs/HANDOFF.md. Each takes the data directory as its argument and reads
 `probes.jsonl` and `probe_labels.jsonl` from it (`entry_scans.py` reads
-`paper_trades.jsonl` and `scans.jsonl`; `screen2m.py` takes an optional number of days
-to look back):
+`paper_trades.jsonl` and `scans.jsonl`; `crowd2m.py` reads `probes.jsonl` and `crowd.jsonl`;
+`screen2m.py` and `crowd2m.py` take an optional number of days to look back):
 
     python analysis/entry2m.py data
 
@@ -16,6 +16,7 @@ to look back):
 | `entry2m.py` | the control for `narrative_first`: entry at the 2-minute probe by SOL bucket, no story filter, and the Poisson check on its 7 bonds in 65 entries | expected 2.5 bonds, p = 0.015 for 7 or more |
 | `screen2m.py` | does anything known for free at the 2-minute probe (the creator's other launches, repeats of the ticker, the creator's own buy, the story match) separate the launches that dump? On-time probes only | no, on the first 15 hours of on-time rows (9 Dec, 517 launches): repeat creators and repeat tickers die more often and also bond more often; a story match selected nothing |
 | `entry_scans.py` | would acting on the scanner's verdict at entry have changed the narrative paper test? Reads the record-only `narrative-entry` scans against the paper outcomes; the screen and the reading were fixed on 9 Dec before the first such scan | not known until the test's 100 entries are in |
+| `crowd2m.py` | is a launch with more SOL in its curve at the 2-minute probe a better buy, and within the same SOL level does the crowd (trades, volume, holders, float concentration) pick the ones worth buying? On-time probes only; the bar for a lead was fixed on 14 Dec 2026, before the first crowd row existed | part 1, 5,151 launches of 9 to 14 Dec: the bond rate rises from 1% at 3-10 SOL to 65% at 70-85, and every bucket loses (EV -0.18 to -0.35 a SOL), because the price has risen with the SOL already in. Part 2: no data yet |
 
 Conventions shared with `scanner/strategies.py`: curve price proportional to
 (30 + SOL)^2, graduation at 85 SOL exited at 0.9x the graduation price, 1.25% fee,

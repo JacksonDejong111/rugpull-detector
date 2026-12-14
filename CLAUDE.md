@@ -20,13 +20,14 @@ or the paper trader.
 - `scanner/scoring.py`: `@rule(id, group, points, lr, why, floor=None)`; 74+ rules into a 0-100 risk score, a verdict and likelihood ratios. `floor` pins the score (hard AVOID).
 - `scanner/narrative.py`: on-platform name bursts and off-platform story matching (Google Trends, CoinGecko trending, HN, `calendar_terms.txt`), with `common_words.txt`, a rarity gate and a 24h warm-up.
 - `scanner/wallets.py`: the self-updating wallet grader (`WalletBook`, `Outcomes`), bot guard, seeds (`data/callers.txt`).
+- `scanner/crowd.py`: the crowd snapshot at the 2-minute probe (buys, sells and volume from DexScreener, holders from RugCheck), written to `data/crowd.jsonl` by the watcher. Record only: nothing reads it back.
 - `scanner/paper.py`: `PaperTrader`, mode `narrative` (live) or `curve` (retired), with the pre-registered 100-entry test.
 - `scanner/book.py`, `scanner/strategies.py`: multi-strategy paper book; `default_strategies()` is `NarrativeFirst` and `WalletFollow` only.
 - `scanner/dataset.py`: `judge_outcome` and dataset assembly. `scanner/notify.py`: Telegram.
 - `evaluation/evaluate_rugpull.py`: the held-out evaluation (time split, precision / recall / false-alarm rate, charts, `metrics.json`); `run()` is also called by the weekly retrain.
 - `train.py`, `evaluate.py`, `backtest.py`, `replay.py`, `exitstudy.py`: models, drift checks, replays, the minute-candle exit study.
 - `analysis/`: the one-off studies behind the "what didn't work" conclusions; re-runnable on `data/`.
-- `deploy/`: `setup.sh`, `pumpscan.service`, `env.example`. `tests/`: 64 tests (4 need scikit-learn and are skipped without it).
+- `deploy/`: `setup.sh`, `pumpscan.service`, `env.example`. `tests/`: 71 tests (4 need scikit-learn and are skipped without it).
 - `docs/USAGE.md`: operator manual. `docs/research/`: findings with the numbers. `data/README.md`: file schemas.
 
 ## Commands
@@ -40,6 +41,7 @@ python pumpscan.py rules | wallets | book | paper-report | seeds <mint> ... | au
 python evaluation/evaluate_rugpull.py --data-dir data --split auto --no-charts   # last 7 days held out
 python evaluation/evaluate_rugpull.py --data-dir data --split 2026-10-30        # the README numbers
 python analysis/entry2m.py data                          # and the other analysis/ scripts
+python analysis/crowd2m.py data                          # buying at 2 minutes by SOL bucket, then by the crowd snapshot
 ```
 
 ## Where it runs

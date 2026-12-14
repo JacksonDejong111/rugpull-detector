@@ -183,6 +183,13 @@ def log_probe(row, data_dir=None):
         fh.write(json.dumps(row, default=str) + "\n")
 
 
+def log_crowd(row, data_dir=None):
+    """One line per coin: trade counts, volume and holders read at its 2-minute probe
+    (scanner/crowd.py). A record: nothing in the watcher reads this file back."""
+    with open(_path("crowd.jsonl", data_dir), "a") as fh:
+        fh.write(json.dumps(row, default=str) + "\n")
+
+
 def probe_late_s(row):
     """Seconds between a probe's slot (created_at + t_minutes) and the moment
     the curve was actually read. Rows written since the timing fix carry it as

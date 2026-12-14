@@ -20,7 +20,7 @@ import queue
 import threading
 import time
 
-from . import chain, dataset, notify, sources
+from . import chain, crowd, dataset, notify, sources
 
 
 def _log(msg):
@@ -31,6 +31,11 @@ def _log(msg):
 # on a story match. Such a scan is a record and nothing else: see Watcher._queue_entry_scan.
 ENTRY_SCAN_REASON = "narrative-entry"
 AT_MIGRATION_MAX_LATE_S = 900   # an "at-migration" scan that could not start within 15 minutes is not one: dropped, not run late
+# The crowd snapshot (scanner/crowd.py): trade counts, volume and holders at the 2-minute probe.
+CROWD_BATCH = 30                # DexScreener takes 30 mints a call
+CROWD_MAX_LATE_S = 45           # a read that would start this long after the probe is not the 2-minute picture: skipped
+CROWD_RC_GAP_S = 1.0            # at least this long between two RugCheck reads: a light user of a free API
+CROWD_RC_PAUSE_S = 600          # after RugCheck answers 429, leave it alone this long; the scans need it more
 
 
 class PumpPortalFeed(threading.Thread):
@@ -47,6 +52,11 @@ class PumpPortalFeed(threading.Thread):
         self.cmds = queue.Queue()      # subscription changes, applied by the feed thread
         self.accounts = set()          # wallets whose trades we follow
         self.tokens = set()            # coins whose first minutes of trades we tap
+        # PumpPortal answers subscribeTokenTrade and subscribeAccountTrade with a refusal unless
+        # the socket was opened with an API key funded with SOL, which this project does not
+        # have (a funded trading key has no place on a paper-only box). Once it has said so,
+        # stop asking: ten thousand refused subscriptions a day buy nothing.
+        self.trades_refused = False
 
     # subscription changes are queued and sent from the feed thread, which owns the socket
     def set_accounts(self, keys):
@@ -60,12 +70,23 @@ class PumpPortalFeed(threading.Thread):
         if mints:
             self.cmds.put(("token-", list(mints)))
 
+    def _on_reply(self, data):
+        """A message that is not an event: the server's answer to a subscription."""
+        note = data.get("message")
+        if isinstance(note, str) and "only available when connecting with an API key" in note and not self.trades_refused:
+            self.trades_refused = True
+            self.accounts, self.tokens = set(), set()
+            _log("pumpportal: trade subscriptions refused (they need an API key funded with SOL); "
+                 "the trade taps and the live wallet watch receive nothing")
+
     def _apply_cmds(self, ws):
         while True:
             try:
                 kind, arg = self.cmds.get_nowait()
             except queue.Empty:
                 return
+            if self.trades_refused:
+                continue                # every command here is a trade subscription
             if kind == "accounts":
                 gone, new = self.accounts - arg, arg - self.accounts
                 if gone:
@@ -119,6 +140,8 @@ class PumpPortalFeed(threading.Thread):
                     except ValueError:
                         continue
                     if isinstance(data, dict):
+                        if "txType" not in data:
+                            self._on_reply(data)
                         self.last_message_at = time.time()
                         # Stamped here, on arrival: the main loop may get to the message much later,
                         # and a launch's age must be measured from when it happened, not from then.
@@ -188,6 +211,18 @@ class Watcher:
         # no strategy entry, no narrative alert, no scan. The tick is 30 s, so 60 s is one
         # missed tick. Slots that were missed entirely are skipped, never back-filled.
         self.probe_late_s = probe_late_s
+        # The crowd snapshot (see _queue_crowd): coins with crowd_min_sol at an on-time 2-minute
+        # probe are read by one worker thread; the main loop writes the rows. Record only.
+        self.crowd_min_sol = cfg.get("crowd_min_sol", 3.0) if cfg.get("crowd", True) else None
+        self._crowd_queue = queue.Queue(maxsize=300)
+        self._crowd_results = queue.Queue()
+        self._crowd_thread = None
+        self._crowd_dex = cfg.get("crowd_dex") or sources.dexscreener_tokens
+        self._crowd_rc = cfg.get("crowd_rugcheck") or (lambda mint: sources.rugcheck_report(mint, timeout=8))
+        self._crowd_clock = time.time
+        self._crowd_sleep = time.sleep
+        self._crowd_last_rc = 0.0
+        self._crowd_rc_pause_until = 0.0
         self.label_max_age_days = label_max_age_days   # stop re-checking scans still undecided after this long
         self._label_thread = None
         self._label_results = queue.Queue()            # label events from the worker, applied by the main loop
@@ -415,6 +450,8 @@ class Watcher:
     def _tap_start(self, mint, now):
         if mint in self.taps or not self.wallets:
             return
+        if getattr(getattr(self, "feed", None), "trades_refused", False):
+            return                  # PumpPortal sends this socket no trades: a tap would record nothing
         if len(self.taps) >= self.MAX_LIVE_TAPS:
             self.stats["taps_skipped"] = self.stats.get("taps_skipped", 0) + 1
             return
@@ -629,6 +666,8 @@ class Watcher:
             if st.get("narr"):
                 row.update({k: v for k, v in st["narr"].items() if k in ("narr_term", "narr_burst_ratio", "narr_position", "narr_first", "narr_score", "narr_offplatform_terms")})
             dataset.log_probe(row, self.data_dir)
+            if on_time and t_minutes == self.checks[0]:
+                self._queue_crowd(st, curve, now, late_s)   # after every decision of this probe, and an input to none
             if curve.get("complete"):
                 st["complete"] = True
                 st["migrated_at"] = st["migrated_at"] or now
@@ -756,6 +795,124 @@ class Watcher:
             self.feed_book({"kind": "scan", "t": time.time(), "mint": mint, "reason": reason, "verdict": sc["verdict"],
                             "fired": [r["id"] for r in (sc.get("fired") or [])],
                             "risk": sc["risk_score"], "features": f})
+
+    # --- the crowd snapshot: trades, volume and holders at the 2-minute probe ----------------
+
+    def _queue_crowd(self, st, curve, now, late_s=None):
+        """Ask for the crowd snapshot of a coin that has just had an on-time 2-minute probe
+        with crowd_min_sol in its curve: how many buys and sells, how much volume, how many
+        holders (scanner/crowd.py).
+
+        Record only. It is queued after the probe's decisions have been made, the reads
+        happen in a worker thread, and the row goes to crowd.jsonl. Nothing reads it back:
+        it is not on the probe row, not in the book's event, not seen by the paper trader,
+        the strategies, the rules or the alerts. The probe loop makes no HTTP call for it
+        and it uses none of the RPC budget. A full queue drops the coin and counts it."""
+        if self.crowd_min_sol is None or curve.get("complete") or curve.get("quote") != "SOL":
+            return False
+        sol = curve.get("sol_in_curve")
+        if sol is None or sol < self.crowd_min_sol:
+            return False
+        item = {"mint": st["mint"], "created_at": st["created_at"], "t_minutes": self.checks[0], "probed_at": round(now, 1),
+                "late_s": late_s, "sol_in_curve": sol, "curve_addr": curve.get("bonding_curve")}
+        try:
+            self._crowd_queue.put_nowait(item)
+        except queue.Full:
+            self.stats["crowd_missed"] = self.stats.get("crowd_missed", 0) + 1
+            return False
+        return True
+
+    def _start_crowd_worker(self):
+        if self.crowd_min_sol is None or self._crowd_thread is not None:
+            return
+        self._crowd_thread = threading.Thread(target=self._crowd_worker, daemon=True)
+        self._crowd_thread.start()
+
+    def _crowd_worker(self):
+        while True:
+            try:
+                self._crowd_run_once(block=True)
+            except Exception as e:
+                _log("crowd read error: %s" % str(e)[:100])
+                time.sleep(5)
+
+    def _crowd_run_once(self, block=False):
+        """Read everything queued, 30 coins to a DexScreener call. Returns the number read."""
+        done = 0
+        while True:
+            batch = []
+            try:
+                batch.append(self._crowd_queue.get(timeout=30) if block and not done else self._crowd_queue.get_nowait())
+                while len(batch) < CROWD_BATCH:
+                    batch.append(self._crowd_queue.get_nowait())
+            except queue.Empty:
+                pass
+            if not batch:
+                return done
+            self._crowd_read(batch)
+            done += len(batch)
+
+    def _crowd_read(self, batch):
+        """Worker: one DexScreener call for the batch, then one RugCheck call a coin. A read
+        that fails or comes too late leaves its fields None and says why in `dex` or `rc`."""
+        clock = self._crowd_clock
+        fresh = [b for b in batch if clock() - b["probed_at"] <= CROWD_MAX_LATE_S]
+        pairs, dex_err = None, "skipped: late"
+        if fresh:
+            try:
+                pairs, dex_err = self._crowd_dex([b["mint"] for b in fresh]), None
+            except Exception as e:
+                dex_err = "%s: %s" % (type(e).__name__, chain.redact(e)[:80])
+        dex_at = clock()
+        for b in batch:
+            row = {"mint": b["mint"], "created_at": b["created_at"], "t_minutes": b["t_minutes"], "probed_at": b["probed_at"],
+                   "late_s": b["late_s"], "sol_in_curve": b["sol_in_curve"]}
+            is_fresh = b in fresh
+            tr = crowd.trades(pairs, b["mint"]) if (is_fresh and pairs is not None) else dict(crowd.NO_TRADES)
+            row.update(tr)
+            row["dex"] = ("skipped: late" if not is_fresh else dex_err) or ("ok" if tr["buys"] is not None else "not listed")
+            # seconds from the coin's creation, and from its probe, to the DexScreener answer
+            row["age_s"], row["read_late_s"] = round(dex_at - b["created_at"], 1), round(dex_at - b["probed_at"], 1)
+            hold, rc = dict(crowd.NO_HOLDERS), None
+            if clock() - b["probed_at"] > CROWD_MAX_LATE_S:
+                rc = "skipped: late"
+            elif clock() < self._crowd_rc_pause_until:
+                rc = "skipped: rugcheck paused"
+            else:
+                wait = self._crowd_last_rc + CROWD_RC_GAP_S - clock()
+                if wait > 0:
+                    self._crowd_sleep(wait)
+                self._crowd_last_rc = clock()
+                try:
+                    hold = crowd.holders(self._crowd_rc(b["mint"]), b.get("curve_addr"), b["sol_in_curve"])
+                    rc = "ok" if hold["holders"] is not None else "empty"
+                except Exception as e:
+                    rc = "%s: %s" % (type(e).__name__, chain.redact(e)[:80])
+                    if "429" in str(e):
+                        self._crowd_rc_pause_until = clock() + CROWD_RC_PAUSE_S
+                        _log("crowd: RugCheck is rate-limiting; holder reads paused for %d minutes" % (CROWD_RC_PAUSE_S // 60))
+            row.update(hold)
+            row["rc"] = rc
+            row["holders_late_s"] = round(clock() - b["probed_at"], 1) if rc in ("ok", "empty") else None
+            self._crowd_results.put(row)
+
+    def _drain_crowd(self):
+        """Main loop: write the rows the worker has finished."""
+        while True:
+            try:
+                row = self._crowd_results.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                dataset.log_crowd(row, self.data_dir)
+                self.stats["crowd_rows"] = self.stats.get("crowd_rows", 0) + 1
+                if row.get("buys") is None:
+                    self.stats["crowd_no_trades"] = self.stats.get("crowd_no_trades", 0) + 1
+                if row.get("holders") is None:
+                    self.stats["crowd_no_holders"] = self.stats.get("crowd_no_holders", 0) + 1
+            except Exception as e:
+                self.stats["crowd_missed"] = self.stats.get("crowd_missed", 0) + 1
+                _log("crowd row not recorded: %s" % str(e)[:100])
 
     # --- record-only scans of narrative entries --------------------------------------------
 
@@ -1010,6 +1167,7 @@ class Watcher:
             self.narrative.feeds.start()
         if self.paper:
             self.paper.start_exit_thread()
+        self._start_crowd_worker()
         _log("watching: checks at %s min, min %.1f SOL in curve%s, max %d full scans/hour, telegram %s" % (
             ",".join(str(c) for c in self.checks), self.min_sol, " (scan all)" if self.scan_all else "",
             self.max_scans_per_hour, "on" if self.telegram.enabled else "off"))
@@ -1028,6 +1186,7 @@ class Watcher:
             except Exception as e:
                 _log("ingest error: %s" % str(e)[:120])
             self._drain_entry_scans()
+            self._drain_crowd()
             if time.time() < next_tick:
                 continue
             next_tick = time.time() + self.tick_seconds
@@ -1053,8 +1212,13 @@ class Watcher:
                 if self.book:
                     _log(self.book.report())
                 if self.wallets:
-                    _log(self.wallets.summary() + "; taps live %d" % len(self.taps))
+                    refused = getattr(getattr(self, "feed", None), "trades_refused", False)
+                    _log(self.wallets.summary() + "; taps live %d%s" % (len(self.taps), ", trade feed refused by PumpPortal" if refused else ""))
                     self._expire_taps(time.time())
+                if self.crowd_min_sol is not None:
+                    _log("crowd snapshots: %d recorded, %d without trade counts, %d without holders, %d missed, %d waiting" % (
+                        self.stats.get("crowd_rows", 0), self.stats.get("crowd_no_trades", 0), self.stats.get("crowd_no_holders", 0),
+                        self.stats.get("crowd_missed", 0), self._crowd_queue.qsize()))
                 if self.narrative:
                     _log(self.narrative.summary())
                     self.narrative.bursts.prune(time.time())

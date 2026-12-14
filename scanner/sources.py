@@ -65,6 +65,18 @@ def dexscreener_pairs(mint):
     return [p for p in data if p.get("chainId") == "solana"]
 
 
+def dexscreener_tokens(mints, timeout=10):
+    """Every pair of up to 30 mints in one call, each with its trade counts and volume.
+    A coin on its bonding curve is listed as dexId "pumpfun" within its first minutes."""
+    mints = [m for m in mints if m][:30]
+    if not mints:
+        return []
+    data = _get("https://api.dexscreener.com/tokens/v1/solana/%s" % ",".join(mints), timeout=timeout)
+    if isinstance(data, dict):
+        data = data.get("pairs") or []
+    return [p for p in (data or []) if isinstance(p, dict) and p.get("chainId") == "solana"]
+
+
 def dexscreener_orders(mint):
     return _get("https://api.dexscreener.com/orders/v1/solana/%s" % mint)
 
@@ -81,8 +93,8 @@ def jupiter_price(mint):
 
 # --- security scanners ------------------------------------------------------------
 
-def rugcheck_report(mint):
-    return _get("https://api.rugcheck.xyz/v1/tokens/%s/report" % mint, timeout=30)
+def rugcheck_report(mint, timeout=30):
+    return _get("https://api.rugcheck.xyz/v1/tokens/%s/report" % mint, timeout=timeout)
 
 
 def rugcheck_summary(mint):
