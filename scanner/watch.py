@@ -1247,6 +1247,53 @@ def _num(v):
 
 
 _too_old_logged = [None]
+_unconfirmed = {}            # mint -> when to ask again about a coin whose pool did not bear out the quote
+UNCONFIRMED_RETRY_S = 12 * 3600
+NO_POOL_RETRY_S = 7 * 86400  # no canonical pool (not a pump.fun launch): it will not have one tomorrow either
+
+
+def label_scan(scan, cfg, horizon_days=1, log=None):
+    """Re-read one scanned coin and write its label. Returns the label event, or None when
+    nothing was written. A surviving outcome needs the canonical pool to bear it out
+    (dataset.confirm_outcome). When the pool contradicts a quote of another pool the coin is
+    not asked about again for 12 hours, and for a week when it has no such pool: each
+    re-check costs six or seven RPC calls, and coins re-read every hour are what emptied
+    the daily budget in November."""
+    from . import features
+    mint = scan["mint"]
+    if time.time() < _unconfirmed.get(mint, 0):
+        return None
+    _unconfirmed.pop(mint, None)
+    raw, _ = sources.collect(mint, cfg)
+    quote = features.build(mint, raw)
+    rpc = cfg.get("rpc") or chain.Rpc(cfg.get("rpc_url") or "https://api.mainnet-beta.solana.com", min_interval=0.26)
+    pools = []
+
+    def read_pool(m, quote_mint):
+        pools.append(chain.get_canonical_pool(rpc, m, quote_mint))
+        return pools[0]
+    try:
+        outcome, seen = dataset.confirm_outcome(scan, quote, read_pool)
+    except Exception as e:          # the pool read failed: no label now, the next pass asks again
+        if log:
+            log("label: pool of %s not read (%s); left for the next pass" % (mint, chain.redact(e)[:80]))
+        return None
+    if not outcome:
+        if pools:
+            missing = pools[0] is not None and not pools[0].get("exists")
+            _unconfirmed[mint] = time.time() + (NO_POOL_RETRY_S if missing else UNCONFIRMED_RETRY_S)
+            if log:
+                log("label: %s not written, %s ($%.0f liquidity quoted)" % (
+                    mint, "it has no pump.fun pool to check" if missing else "its pool does not bear out the quote", quote.get("liquidity_usd") or 0))
+        return None
+    extra = dataset.label_extra(quote, seen)
+    if log and extra and "quoted_price" in extra:
+        log("label: %s is %s by its pool, the quote was wrong ($%.0f liquidity quoted, $%.0f there)" % (
+            mint, outcome, extra.get("quoted_liquidity") or 0, seen["liquidity_usd"]))
+    dataset.add_label(mint, outcome, "autolabel", cfg["data_dir"], price_now=seen.get("price_usd"),
+                      liquidity_now=seen.get("liquidity_usd"), horizon_days=horizon_days, extra=extra)
+    return {"kind": "label", "t": time.time(), "mint": mint, "horizon_days": horizon_days, "outcome": outcome,
+            "price_now": seen.get("price_usd"), "liquidity_now": seen.get("liquidity_usd")}
 
 
 def autolabel_scans(cfg, min_age_hours=24, on_label=None, max_age_days=None, log=None):
@@ -1261,7 +1308,6 @@ def autolabel_scans(cfg, min_age_hours=24, on_label=None, max_age_days=None, log
     hour, which is what emptied the daily budget. No label is written for
     them; they stay unlabeled, as they were. The pass also stops as soon as the
     part of the budget open to it is used."""
-    from . import features
     stats = {}
     pending = dataset.unlabeled_scans(min_age_hours, cfg["data_dir"],
                                       max_age_hours=max_age_days * 24 if max_age_days else None, stats=stats)
@@ -1271,39 +1317,26 @@ def autolabel_scans(cfg, min_age_hours=24, on_label=None, max_age_days=None, log
     rpc = cfg.get("rpc")
     budget_left = getattr(rpc, "budget_left", None)
     quick = dict(cfg, social=False, fast=True)
-    n = 0
     written = []
     for k, scan in enumerate(pending):
         if budget_left is not None and not budget_left():
             if log:
                 log("autolabel: RPC budget for labeling is used today; %d scans wait for the next pass" % (len(pending) - k))
             break
-        raw, _ = sources.collect(scan["mint"], quick)
-        now = features.build(scan["mint"], raw)
-        outcome = dataset.judge_outcome(scan, now)
-        if outcome:
-            dataset.add_label(scan["mint"], outcome, "autolabel", cfg["data_dir"],
-                              price_now=now.get("price_usd"), liquidity_now=now.get("liquidity_usd"))
-            written.append({"kind": "label", "t": time.time(), "mint": scan["mint"], "horizon_days": 1, "outcome": outcome,
-                            "price_now": now.get("price_usd"), "liquidity_now": now.get("liquidity_usd")})
-            n += 1
+        ev = label_scan(scan, quick, log=log)
+        if ev:
+            written.append(ev)
     for horizon in (3, 7):
         for scan in dataset.scans_due_for_horizon(horizon, cfg["data_dir"], max_late_days=max_age_days)[:60]:
             if budget_left is not None and not budget_left():
                 break
-            raw, _ = sources.collect(scan["mint"], quick)
-            now = features.build(scan["mint"], raw)
-            outcome = dataset.judge_outcome(scan, now)
-            if outcome:
-                dataset.add_label(scan["mint"], outcome, "autolabel", cfg["data_dir"],
-                                  price_now=now.get("price_usd"), liquidity_now=now.get("liquidity_usd"), horizon_days=horizon)
-                written.append({"kind": "label", "t": time.time(), "mint": scan["mint"], "horizon_days": horizon, "outcome": outcome,
-                                "price_now": now.get("price_usd"), "liquidity_now": now.get("liquidity_usd")})
-                n += 1
+            ev = label_scan(scan, quick, horizon_days=horizon, log=log)
+            if ev:
+                written.append(ev)
     if on_label:
         for ev in written:
             on_label(ev)
-    return n
+    return len(written)
 
 
 def autolabel_probes(rpc, data_dir, min_age_hours=24, on_label=None):

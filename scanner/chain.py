@@ -33,6 +33,7 @@ SYSTEM_PROGRAM = "11111111111111111111111111111111"
 SOL_MINT = "So11111111111111111111111111111111111111112"
 USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 BONDING_CURVE_DISCRIMINATOR = bytes([23, 183, 248, 55, 96, 216, 172, 96])
+PUMPSWAP_POOL_DISCRIMINATOR = hashlib.sha256(b"account:Pool").digest()[:8]
 
 # pump.fun curve constants (Global account defaults, stable since launch).
 # Mayhem-mode coins have 2B supply; always prefer token_total_supply read from
@@ -381,6 +382,61 @@ def parse_bonding_curve(raw, pda=None):
         "price_sol": price_sol,
         "sol_in_curve": (rq / 1e9) if quote == "SOL" else None,
     }
+
+
+def canonical_pool_pda(mint, quote_mint=SOL_MINT):
+    """The pool pump.fun itself opens when a curve completes (PumpSwap pool index 0, created
+    by the mint's pool authority, in the token the curve was quoted in). Anyone can open
+    other pools of the same coin."""
+    authority = find_program_address([b"pool-authority", b58decode(mint)], PUMP_PROGRAM)[0]
+    return find_program_address([b"pool", struct.pack("<H", 0), b58decode(authority), b58decode(mint), b58decode(quote_mint)],
+                                PUMPSWAP_PROGRAM)[0]
+
+
+def get_canonical_pool(rpc, mint, quote_mint=SOL_MINT):
+    """Price and reserves of the canonical PumpSwap pool, from the chain, in one call: the
+    vault addresses are derived (under both token programs) instead of read first.
+    exists is False when there is no such pool; None when the read cannot be trusted, for
+    example vaults that are not where the pool account says they are."""
+    import base64
+    pool = canonical_pool_pda(mint, quote_mint)
+    vaults = [associated_token_address(pool, m, prog) for m in (mint, quote_mint) for prog in (TOKEN_2022_PROGRAM, TOKEN_PROGRAM)]
+    res = rpc.call("getMultipleAccounts", [[pool, quote_mint] + vaults, {"encoding": "base64"}]) or {}
+    vals = res.get("value") or []
+    if len(vals) != 6:
+        return None
+    if not vals[0]:
+        return {"pool": pool, "exists": False}
+    raw = [base64.b64decode(v["data"][0]) if v else b"" for v in vals]
+    return parse_pool(raw[0], mint, quote_mint, raw[1], dict(zip(vaults, raw[2:])), pool)
+
+
+def parse_pool(raw, mint, quote_mint, quote_mint_account, vaults, pda=None):
+    """PumpSwap Pool layout (checked against live pools, Dec 2026): 8-byte discriminator,
+    pool_bump u8 @8, index u16 @9, creator @11, base_mint @43, quote_mint @75, lp_mint @107,
+    base vault @139, quote vault @171, lp_supply u64 @203, coin_creator @211, two flags,
+    virtual_quote_reserves i64 @245. The price is (quote tokens in the vault + virtual) /
+    coins in the vault. The virtual part is 17.58 SOL on ordinary coins, so a drained pool
+    still shows a price of some 18 SOL of market cap; on mayhem-mode coins it is zero or a
+    hair below it, which is why the field is read as signed.
+
+    quote_mint_account: the raw mint account, for its decimals (@44). vaults: {address: raw
+    token account}. Returns None when anything does not line up."""
+    if len(raw) < 211 or raw[:8] != PUMPSWAP_POOL_DISCRIMINATOR or len(quote_mint_account) < 45:
+        return None
+    if b58encode(raw[43:75]) != mint or b58encode(raw[75:107]) != quote_mint:
+        return None
+    base_acc, quote_acc = vaults.get(b58encode(raw[139:171])), vaults.get(b58encode(raw[171:203]))
+    if not base_acc or not quote_acc or len(base_acc) < 72 or len(quote_acc) < 72:
+        return None
+    unit = 10.0 ** quote_mint_account[44]
+    tokens = struct.unpack_from("<Q", base_acc, 64)[0] / 1e6
+    quote = struct.unpack_from("<Q", quote_acc, 64)[0] / unit
+    virtual = struct.unpack_from("<q", raw, 245)[0] / unit if len(raw) >= 253 else 0.0
+    if tokens <= 0 or quote + virtual <= 0:
+        return None
+    return {"pool": pda, "exists": True, "quote_mint": quote_mint, "tokens": tokens, "quote": quote, "virtual_quote": virtual,
+            "price_quote": (quote + virtual) / tokens}
 
 
 def _token_deltas(tx, mint):

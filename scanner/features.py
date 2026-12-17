@@ -183,6 +183,11 @@ def build(mint, raw):
     f["is_mayhem_mode"] = curve.get("mayhem") if curve.get("exists") else None
     f["is_holder_reward"] = curve.get("is_holder_reward") if curve.get("exists") else None
     f["pool_type"] = (main or {}).get("dexId") if f["bonding_complete"] else "pumpfun"
+    f["pair_address"] = (main or {}).get("pairAddress")      # the pool the price and liquidity below are read from
+    f["pair_quote"] = ((main or {}).get("quoteToken") or {}).get("address")
+    native = _f((main or {}).get("priceNative"))
+    f["pair_quote_usd"] = _f(main.get("priceUsd")) / native if (native and _f(main.get("priceUsd"))) else None
+    f["dex_pairs"] = len(pairs) if raw.get("dexscreener") is not None else None   # 0 = DexScreener answered and lists none
     f["migrated_minutes_ago"] = (now - amm_pair["pairCreatedAt"] / 1000.0) / 60.0 if (amm_pair and amm_pair.get("pairCreatedAt")) else None
 
     f["koth_reached"] = bool(pf.get("king_of_the_hill_timestamp")) if "king_of_the_hill_timestamp" in pf else None

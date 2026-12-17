@@ -19,6 +19,8 @@ import re
 import sys
 import time
 
+from . import chain
+
 DEFAULT_DIR = os.environ.get("PUMPSCAN_DATA_DIR", "data")
 
 
@@ -44,9 +46,11 @@ def log_scan(result, data_dir=None, reason=None, extra=None):
         fh.write(json.dumps(row, default=str) + "\n")
 
 
-def add_label(mint, outcome, note="", data_dir=None, price_now=None, liquidity_now=None, horizon_days=1):
+def add_label(mint, outcome, note="", data_dir=None, price_now=None, liquidity_now=None, horizon_days=1, extra=None):
     row = {"labeled_at": int(time.time()), "mint": mint, "outcome": outcome, "note": note,
            "price_now": price_now, "liquidity_now": liquidity_now, "horizon_days": horizon_days}
+    if extra:
+        row.update(extra)
     with open(_path("labels.jsonl", data_dir), "a") as fh:
         fh.write(json.dumps(row) + "\n")
 
@@ -172,6 +176,73 @@ def judge_outcome(scan_row, now_features):
     if progress is not None and progress < 5 and txns is not None and txns < 5:
         return "dead"
     return None  # still in play, judge later
+
+
+SURVIVED = ("alive", "faded", "graduated")
+
+
+def _pool_quote(f):
+    """(quote mint of the coin's canonical pool, its price in USD or None). The curve names
+    the quote; a coin whose curve was not read is taken to have the quote of its pair. SOL
+    comes from Jupiter. Anything else is priced from the pair itself: a pair whose coin
+    price is wrong still has the price of its quote token about right."""
+    q = f.get("quote")
+    mint = {"SOL": chain.SOL_MINT, "USDC": chain.USDC_MINT}.get(q, q) or f.get("pair_quote") or chain.SOL_MINT
+    usd = f.get("sol_usd") if mint == chain.SOL_MINT else 1.0 if mint == chain.USDC_MINT else None
+    if not usd and f.get("pair_quote") == mint:
+        usd = f.get("pair_quote_usd")
+    return mint, usd
+
+
+def confirm_outcome(scan_row, now_features, read_pool):
+    """(outcome, features it rests on). A label that says a coin survived has to be borne
+    out by the reserves of its canonical pool; judge_outcome alone believes the quote.
+
+    Why: DexScreener's price is that of the last trade, whatever its size. On 26 and 29 Oct
+    2026 a wave of dust trades went through drained pools, each a few thousandths of a
+    coin for 2 lamports, the least a trade can cost. Rounded up like that the price is
+    anything, and it is multiplied by the coins in the pool, which after a drain is nearly
+    the whole supply: coins worth $1,800 were labeled alive with $80,000 of liquidity
+    (docs/research/day-later-labels.md). The reserves cannot be moved that way.
+
+    read_pool(mint, quote_mint) is chain.get_canonical_pool bound to a client: one RPC
+    call, made only when the quote says the coin survived (about a quarter of the labels):
+      the pool agrees                    the outcome judged on the pool's own price and liquidity
+      the pool disagrees, and the quote  the pool's outcome: these are its reserves, the quote
+        is of this pool or of none         is wrong (a coin DexScreener has dropped is priced from
+                                           RugCheck's stored report)
+      the quote is of another pool, or   None. Nothing is written; the caller asks again later
+        pool or quote price are unread
+    A read that fails raises, so the caller can tell a passing fault from a real doubt."""
+    outcome = judge_outcome(scan_row, now_features)
+    if outcome not in SURVIVED:
+        return outcome, now_features
+    quote_mint, usd = _pool_quote(now_features)
+    pool = read_pool(scan_row["mint"], quote_mint)
+    if not pool or not pool.get("exists") or not usd:
+        return None, now_features
+    price = pool["price_quote"] * usd
+    # liquidity as DexScreener counts it: both sides of the pool, the coins at the pool's price
+    seen = dict(now_features, price_usd=price, liquidity_usd=pool["tokens"] * price + pool["quote"] * usd,
+                pool_quote_usd=pool["quote"] * usd)
+    own = judge_outcome(scan_row, seen)
+    only_pool = now_features.get("pair_address") == pool["pool"] or now_features.get("dex_pairs") == 0
+    if own in SURVIVED or (own and only_pool):
+        return own, seen
+    return None, now_features
+
+
+def label_extra(quote, seen):
+    """What a label row keeps besides the outcome: the dollars of SOL (or other quote token)
+    really in the pool, and the quoted price when it was off by more than a factor of two,
+    so a bad day can be found again."""
+    if "pool_quote_usd" not in seen:
+        return None
+    out = {"pool_quote_usd": round(seen["pool_quote_usd"], 2)}
+    q, p = quote.get("price_usd"), seen["price_usd"]
+    if q and not 0.5 <= q / p <= 2.0:
+        out.update(quoted_price=q, quoted_liquidity=quote.get("liquidity_usd"))
+    return out
 
 
 # --- probes: cheap curve snapshots of every launch the watcher sees ----------------

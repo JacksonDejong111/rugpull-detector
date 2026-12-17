@@ -96,13 +96,9 @@ def cmd_autolabel(args):
     pending = dataset.unlabeled_scans(args.min_age_hours, cfg["data_dir"])
     print("%d full scans to judge" % len(pending))
     for scan in pending:
-        raw, _ = sources.collect(scan["mint"], cfg)
-        now = features.build(scan["mint"], raw)
-        outcome = dataset.judge_outcome(scan, now)
-        if outcome:
-            dataset.add_label(scan["mint"], outcome, "autolabel", cfg["data_dir"],
-                              price_now=now.get("price_usd"), liquidity_now=now.get("liquidity_usd"))
-            print("%s -> %s" % (scan["mint"], outcome))
+        ev = watch.label_scan(scan, cfg, log=print)
+        if ev:
+            print("%s -> %s" % (scan["mint"], ev["outcome"]))
         else:
             print("%s -> undecided, will retry later" % scan["mint"])
     probes = dataset.unlabeled_probe_mints(args.min_age_hours, cfg["data_dir"])
