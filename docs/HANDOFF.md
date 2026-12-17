@@ -39,6 +39,7 @@ detection half.
 - 12 Dec: the narrative paper test reached its 100th counted entry and failed: 7 bonds where 8 were needed, EV -0.205, -0.295 without the best trade. On 14 Dec the owner chose to leave the paper trader running for now.
 - 14 Dec: readout of the five days on the new scan order (see "The five days after the scan-order change"). PumpPortal's trade subscriptions were found to be refused, so the trade taps and the live wallet watch had never received a trade. A crowd snapshot (buys, sells, volume and holders at the 2-minute probe) was added, record only, with its readout fixed in advance. Tests 71. Deployed 14 Dec 22:24 UTC.
 - 14 Dec: the part of the RPC budget kept for probes made to shrink through the UTC day, on the owner's go-ahead (open item 17), so that scans and labeling no longer stop in the evening. Tests 73. Deployed 14 Dec 22:43 UTC. That day's scans had stopped at 19:00 UTC; the first one on the new code ran at 22:44.
+- 16 Dec: the day-later labels checked against the coins' own pools on the chain (`docs/research/day-later-labels.md`), after coins dead at the check were found labeled `alive`. 18 training labels are wrong, none of the 101 test labels that say a coin survived is, and correcting them moves the headline numbers by a point or less. A fix for new labels is on the branch `confirm-labels-with-pool` (tests 85), not deployed.
 
 ## The 8 Dec audit
 
@@ -117,6 +118,7 @@ The curve-entry and stop studies below were run on probe rows that the 8 Dec aud
 - To work on it locally: `scp -r pumpscan:/opt/pumpscan/data ./data` into the repo root (gitignored), then the `evaluation/` and `analysis/` scripts take `data` as their data directory.
 - `watch.log` is the only log. Read it over ssh; do not copy it into the repository folder.
 - The sandbox that built the project lost its files twice; the repository and the droplet are the only sources of truth. Nothing of value exists outside them.
+- What a label is worth (16 Dec, `docs/research/day-later-labels.md`). Day-1 labels written on 26 and 29 Oct include dead coins called `alive` or `faded`, because DexScreener's price is the last trade's and a wave of 2-lamport trades went through drained pools. Coins scanned from the evening of 30 Oct to 2 Nov were judged about three days after the scan. Outside the evaluation population most `faded` labels before 17 Nov are pools that were already empty at the scan. For coins scanned before 17 Nov the 3- and 7-day labels were written about two weeks after it, both of them. From 17 Nov on all three are on time. Once the `confirm-labels-with-pool` branch runs, a label that says a coin survived carries `pool_quote_usd` (the dollars of SOL really in its pool), and `quoted_price` and `quoted_liquidity` when DexScreener was off by more than a factor of two.
 
 ## Operations notes
 
@@ -158,6 +160,7 @@ The curve-entry and stop studies below were run on probe rows that the 8 Dec aud
 18. From 21 Dec, with a week of crowd rows: `python analysis/crowd2m.py data`. First check coverage (`dex` and `rc` saying `ok`, `read_late_s`), then read part 2 against the bar written in the script. A lead gets a pre-registered paper test of its own; anything less is recorded as not shown to work.
 19. The dead trade feed: decide whether to delete the trade tap and `wallet_follow` or leave them inert. README "What I'd do next" item 3 speaks of "the first-buyer trade tap", which has never recorded a trade: wording only.
 20. Service memory grows slowly (about 230 MB nine hours after a start, 401 MB after 39). Find what holds it before it matters; the unattended-upgrade restarts hide it for now.
+21. Labels (16 Dec). Deploy `confirm-labels-with-pool` or not. After that, the owner's to decide: whether to append corrected rows for the 18 wrong labels (the latest row wins, nothing is rewritten); whether the README says that a third of its test labels were judged three days after the scan and not within 24 hours; and whether a pool with under 5 SOL really left should count as rugged whatever the SOL price (the $2,000 line sits on the value of an empty pool). `python analysis/label_truth.py data` repeats the check.
 
 ## Decisions and why
 
