@@ -178,6 +178,22 @@ def judge_outcome(scan_row, now_features):
     return None  # still in play, judge later
 
 
+def undecided_for_now(scan_row, now_features):
+    """True when judge_outcome said None although this read lacked nothing, so the next
+    pass would only get the same answer: the coin is still on its curve and either still
+    trading or no longer listed by DexScreener (its trade count stays unknown), or it has
+    migrated and the scan has no price to compare with. False when a read is missing (the
+    curve, DexScreener, or the liquidity or price of a migrated coin): the next pass can
+    put that right."""
+    complete = now_features.get("bonding_complete")
+    if complete is None:
+        return False
+    if not complete:
+        return now_features.get("dex_pairs") is not None
+    return (now_features.get("liquidity_usd") is not None and now_features.get("price_usd") is not None
+            and not scan_row["features"].get("price_usd"))
+
+
 SURVIVED = ("alive", "faded", "graduated")
 
 

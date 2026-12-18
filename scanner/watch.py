@@ -1247,9 +1247,10 @@ def _num(v):
 
 
 _too_old_logged = [None]
-_unconfirmed = {}            # mint -> when to ask again about a coin whose pool did not bear out the quote
+_unconfirmed = {}            # mint -> when to ask again about a coin that could not be labeled (in memory: a restart asks about all of them once)
 UNCONFIRMED_RETRY_S = 12 * 3600
 NO_POOL_RETRY_S = 7 * 86400  # no canonical pool (not a pump.fun launch): it will not have one tomorrow either
+UNDECIDED_RETRY_S = 12 * 3600
 
 
 def label_scan(scan, cfg, horizon_days=1, log=None):
@@ -1258,7 +1259,13 @@ def label_scan(scan, cfg, horizon_days=1, log=None):
     (dataset.confirm_outcome). When the pool contradicts a quote of another pool the coin is
     not asked about again for 12 hours, and for a week when it has no such pool: each
     re-check costs six or seven RPC calls, and coins re-read every hour are what emptied
-    the daily budget in November."""
+    the daily budget in November.
+
+    A coin that cannot be judged although nothing was missing from the read (still on its
+    curve, see dataset.undecided_for_now) also waits 12 hours. Most of the narrative-entry
+    scans are such coins, and by 17 Dec 2026 re-reading 44 of them every hour took about
+    5,900 of the day's 14,000 calls. A coin whose read lacked something is asked about at
+    the next pass, as before."""
     from . import features
     mint = scan["mint"]
     if time.time() < _unconfirmed.get(mint, 0):
@@ -1285,6 +1292,8 @@ def label_scan(scan, cfg, horizon_days=1, log=None):
             if log:
                 log("label: %s not written, %s ($%.0f liquidity quoted)" % (
                     mint, "it has no pump.fun pool to check" if missing else "its pool does not bear out the quote", quote.get("liquidity_usd") or 0))
+        elif dataset.undecided_for_now(scan, quote):
+            _unconfirmed[mint] = time.time() + UNDECIDED_RETRY_S
         return None
     extra = dataset.label_extra(quote, seen)
     if log and extra and "quoted_price" in extra:
@@ -1326,6 +1335,9 @@ def autolabel_scans(cfg, min_age_hours=24, on_label=None, max_age_days=None, log
         ev = label_scan(scan, quick, log=log)
         if ev:
             written.append(ev)
+    waiting = sum(1 for scan in pending if time.time() < _unconfirmed.get(scan["mint"], 0))
+    if log and waiting:
+        log("autolabel: %d scans that could not be labeled wait for a later pass" % waiting)
     for horizon in (3, 7):
         for scan in dataset.scans_due_for_horizon(horizon, cfg["data_dir"], max_late_days=max_age_days)[:60]:
             if budget_left is not None and not budget_left():
